@@ -20,7 +20,10 @@ from tbf16.lowprec import (convert_fp4, convert_fp8, convert_fp8_to_nvfp8, conve
                            quantize_mxfp8, scaled_linear_mxfp8, convert_int8_fp16scale,
                            dequantize_int8_fp16scale_blocks, prepare_weight_int8_fp16scale,
                            quantize_int8_fp16scale_blocks, scaled_linear_int8_fp16scale,
-                           LinearSimTrain, convert_train_int8_fp16scale, convert_train_mxfp8)
+                           LinearSimTrain, convert_train_int8_fp16scale, convert_train_mxfp8,
+                           convert_int4_fp16scale, dequantize_int4_fp16scale_blocks,
+                           prepare_weight_int4_fp16scale, quantize_int4_fp16scale_blocks,
+                           scaled_linear_int4_fp16scale, unpack_int4)
 
 try:
     import ml_dtypes
@@ -426,6 +429,53 @@ def test_int8_fp16scale():
     assert y1.shape == (1, 64) and torch.isfinite(y1).all()
 
 
+def test_int4_fp16scale():
+    """int4 data + fp16 scale per block vs NVFP4/int8. Measured Gaussian
+    256x4096 @ 4096x1024 vs fp64: block 16 12.06% W+A / 8.54% W-only at
+    0.625 B/w, block 32 13.72%/9.70% at 0.5625 (= NVFP4 bytes, NVFP4
+    13.43%/9.51%), block 64 15.28%/10.74% at 0.53125; int8+fp16scale
+    block 32 is 0.76%/0.53% at 1.0625 B/w."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    errs = {}
+    for block in (16, 32, 64):
+        prep = prepare_weight_int4_fp16scale(w, block)
+        errs[block] = (rel_err(scaled_linear_int4_fp16scale(x, prep), ref),
+                       rel_err(scaled_linear_int4_fp16scale(x, prep, quantize_act=False), ref),
+                       prep.nbytes / w.numel())
+    e_nv = rel_err(scaled_linear_nvfp4(x, prepare_weight_nvfp4(w)), ref)
+    print("int4+fp16scale linear rel err vs fp64: " +
+          ", ".join(f"b{b} W+A {e[0]:.4f} W-only {e[1]:.4f} {e[2]:.5f} B/w"
+                    for b, e in errs.items()) + f"; NVFP4 W+A {e_nv:.4f}")
+    assert errs[16][0] < 0.14 and errs[16][1] < 0.10
+    assert errs[16][0] < errs[32][0] < errs[64][0]   # smaller block, less error
+    assert errs[16][0] < e_nv                        # beats NVFP4, more bytes
+    assert abs(errs[32][2] - 0.5625) < 0.001         # same bytes as NVFP4
+    # exactness vs fp64 on the same quantized operands (int32 GEMM)
+    prep = prepare_weight_int4_fp16scale(w, 16)
+    y = scaled_linear_int4_fp16scale(x, prep)
+    xq = dequantize_int4_fp16scale_blocks(*quantize_int4_fp16scale_blocks(x, 16), K, 16)
+    eq = rel_err(y, xq.double() @ prep.dequantize().double().t())
+    assert eq < 1e-5, eq
+    # packed nibble roundtrip incl. odd K, codes in [-8, 7], fp16 scales
+    packed, scales = quantize_int4_fp16scale_blocks(torch.randn(4, 37), 16)
+    codes = unpack_int4(packed, 37)
+    assert packed.shape == (4, 19) and scales.dtype == torch.float16
+    assert codes.min() >= -8 and codes.max() <= 7
+    p0, s0 = quantize_int4_fp16scale_blocks(torch.zeros(4, 37), 16)
+    assert torch.equal(dequantize_int4_fp16scale_blocks(p0, s0, 37, 16),
+                       torch.zeros(4, 37))
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_int4_fp16scale(model)
+    assert torch.isfinite(model(torch.randn(4, 256))).all()
+    y1 = scaled_linear_int4_fp16scale(torch.randn(1, 256),
+                                      prepare_weight_int4_fp16scale(torch.randn(64, 256)))
+    assert y1.shape == (1, 64) and torch.isfinite(y1).all()
+
+
 def test_train_sim():
     """Training simulation: MXFP8 e4m3 fwd / e5m2 bwd vs int8+fp16scale.
     Measured CPU Gaussian M=256 K=4096 N=1024 vs fp64: MXFP8 recipe fwd
@@ -492,6 +542,7 @@ if __name__ == "__main__":
     test_fp8_to_nvfp8()
     test_mxfp8()
     test_int8_fp16scale()
+    test_int4_fp16scale()
     test_train_sim()
     test_fp8_vs_int8_distributions()
     print("OK")

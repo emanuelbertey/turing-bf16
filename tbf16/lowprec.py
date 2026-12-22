@@ -1150,6 +1150,162 @@ def convert_int8_fp16scale(model, block=32, quantize_act=True):
 
 
 
+# --- int4 data + fp16 scale per block (Triton-Turing int4 MMA shape) -------
+# Same layout as the int8+fp16-scale variant above at 4 bits: signed int4
+# codes in [-8, 7] packed two per byte, per-block fp16 scale = amax / 7
+# stored as fp16 and used as stored. Storage 0.5 byte/element + 2 scale
+# bytes per block: 0.625 B/weight at block 16, 0.5625 at block 32 (same
+# bytes as NVFP4), 0.53125 at block 64. This is the operand shape Turing's
+# int4 tensor cores eat (m8n8k32); torch has no int4 GEMM, so here it is a
+# value-exact simulation (per-block int32 GEMM on CPU, unpacked to int8
+# _int_mm on CUDA -- int8 cores, NOT int4 speed). Real int4 speed needs an
+# int4 MMA kernel (Triton-Turing measured 82-101 TOPS on a T4, vs int8
+# Triton 32-39 and cuBLAS int8 B^T-view 41.6).
+# Measured (CPU, Gaussian 256x4096 @ 4096x1024, linear rel err vs fp64):
+# int4+fp16scale block 16: 12.06% weights+activations / 8.54% weights
+# only; block 32: 13.72% / 9.70%; block 64: 15.28% / 10.74%. NVFP4 block
+# 16 (0.5625 B/weight): 13.43% / 9.51% -- int4 block 16 beats it on error
+# for 11% more bytes, int4 block 32 ties it at the same bytes. Mixed
+# W-int4/A-int8: 8.56% (W block 16), same as weights-only: the int4 side
+# sets the error either way. Against int8+fp16scale block 32 (0.76% /
+# 0.53%, 1.0625 B/weight) int4 error is ~16x: 15 linear levels per block
+# is 15 levels. With 0.1% x100 activation outliers int4 block 32 W+A is
+# 11.25% vs NVFP4 10.76% (e2m1 exponent helps there). Verdict: int4 is an
+# inference/memory play (half the bytes of int8, ~2x int8 TOPS on Turing
+# int4 MMA), not a training format at this error.
+
+def quantize_int4_fp16scale_blocks(x, block=16):
+    """(R, K) float -> (packed int4 codes uint8 (R, ceil(K/2)), scales fp16
+    (R, ceil(K/block))). Codes are signed [-8, 7], stored as two's-complement
+    nibbles, low nibble first (pack_fp4 layout); scale = amax / 7."""
+    assert x.dim() == 2
+    R, K = x.shape
+    nb = math.ceil(K / block)
+    pad = nb * block - K
+    xf = x.float()
+    if pad:
+        xf = F.pad(xf, (0, pad))
+    xb = xf.reshape(R, nb, block)
+    amax = xb.abs().amax(dim=2)
+    scales = (amax / 7.0).half()                # stored fp16, used as stored
+    sf = scales.float()
+    q = torch.round(xb / torch.where(sf > 0, sf, torch.ones_like(sf))[:, :, None])
+    codes = q.clamp(-8, 7).reshape(R, nb * block)[:, :K].long()
+    return pack_fp4((codes & 0xF).to(torch.uint8)), scales
+
+
+def unpack_int4(packed, K):
+    """Packed int4 nibbles -> signed codes int8 (R, K) in [-8, 7]."""
+    nib = unpack_fp4(packed, K).long()
+    return torch.where(nib >= 8, nib - 16, nib).to(torch.int8)
+
+
+def dequantize_int4_fp16scale_blocks(packed, scales, K, block=16,
+                                     dtype=torch.float32):
+    """Inverse of quantize_int4_fp16scale_blocks."""
+    codes = unpack_int4(packed, K)
+    R = codes.shape[0]
+    nb = scales.shape[1]
+    pad = nb * block - K
+    c = codes.float()
+    if pad:
+        c = F.pad(c, (0, pad))
+    vals = c.reshape(R, nb, block) * scales.float()[:, :, None]
+    return vals.reshape(R, nb * block)[:, :K].to(dtype)
+
+
+class _PreparedInt4FP16Scale:
+    """int4 weight: packed codes (N, ceil(K/2)) + per-block fp16 scales."""
+
+    def __init__(self, w, block=16):
+        self.block, self.shape = block, w.shape
+        self.codes, self.scales = quantize_int4_fp16scale_blocks(w.contiguous(), block)
+
+    def dequantize(self, dtype=torch.float32):
+        return dequantize_int4_fp16scale_blocks(
+            self.codes, self.scales, self.shape[1], self.block, dtype)
+
+    @property
+    def nbytes(self):
+        return self.codes.numel() + self.scales.numel() * 2
+
+
+def prepare_weight_int4_fp16scale(w, block=16):
+    """nn.Linear weight (N, K) -> packed int4 codes + fp16 block scales."""
+    return _PreparedInt4FP16Scale(w, block)
+
+
+@torch.autocast("cuda", enabled=False)
+def scaled_linear_int4_fp16scale(x, prep, bias=None, quantize_act=True):
+    """y = x @ W^T + b: int4 data, fp16 scale per block, per-block exact
+    integer GEMM (int32 accumulation), fp16 scales undone in fp32.
+    Simulation of the int4 operand values: on CUDA the codes unpack to
+    int8 for _int_mm (int8 cores), so this does not claim int4 MMA speed.
+    quantize_act=False keeps x in fp16 (weights-only, 8.54% vs 12.06%
+    measured at block 16)."""
+    if not quantize_act:
+        return _weight_only_linear(x, prep, bias)
+    block = prep.block
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1]).contiguous()
+    M, K = x2.shape
+    N = prep.shape[0]
+    x_packed, x_scales = quantize_int4_fp16scale_blocks(x2, block)
+    x_codes = unpack_int4(x_packed, K)
+    w_codes = unpack_int4(prep.codes, K)
+    out = torch.zeros((M, N), device=x.device, dtype=torch.float32)
+    for b in range(x_scales.shape[1]):
+        k0, k1 = b * block, min(K, (b + 1) * block)
+        xb = x_codes[:, k0:k1].contiguous()
+        wb = w_codes[:, k0:k1]                          # (N, kb)
+        if x.is_cuda and M > 16 and (k1 - k0) % 8 == 0 and N % 8 == 0:
+            c = torch._int_mm(xb, wb.t())               # int8 cores, int32 out
+        else:
+            c = xb.int() @ wb.int().t()                 # CPU / small-M: same math
+        out += c.float() * x_scales[:, b].float()[:, None] * prep.scales[:, b].float()[None, :]
+    if bias is not None:
+        out += bias.float()
+    return out.reshape(*shape[:-1], N).to(x.dtype)
+
+
+class LinearInt4FP16Scale(nn.Module):
+    """nn.Linear with packed int4 weight storage + fp16 block scales."""
+
+    def __init__(self, lin, block=16, quantize_act=True):
+        super().__init__()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+        prep = prepare_weight_int4_fp16scale(lin.weight.data, block)
+        self.block, self.quantize_act = block, quantize_act
+        self.register_buffer("codes", prep.codes)
+        self.register_buffer("scales", prep.scales)
+        self.bias = lin.bias
+
+    def _prep(self):
+        p = _PreparedInt4FP16Scale.__new__(_PreparedInt4FP16Scale)
+        p.block = self.block
+        p.shape = (self.out_features, self.in_features)
+        p.codes, p.scales = self.codes, self.scales
+        return p
+
+    @property
+    def weight(self):
+        return self._prep().dequantize(torch.bfloat16)
+
+    def forward(self, x):
+        return scaled_linear_int4_fp16scale(x, self._prep(), self.bias, self.quantize_act)
+
+    def extra_repr(self):
+        return f"in_features={self.in_features}, out_features={self.out_features}, block={self.block}"
+
+
+def convert_int4_fp16scale(model, block=16, quantize_act=True):
+    """Replace every nn.Linear with LinearInt4FP16Scale, in place. int4
+    data + fp16 scale per block: 0.625 byte/weight at block 16, measured
+    12.06% linear rel err vs fp64 (CPU); value simulation of the Turing
+    int4 MMA operand shape, no int4 speed claim from torch."""
+    return _convert_lowprec(model, lambda lin: LinearInt4FP16Scale(lin, block, quantize_act))
+
+
 # --- training simulation: MXFP8 e4m3 fwd / e5m2 bwd, int8+fp16scale -------
 # Algorithm-compatibility simulation only (CPU here, no speed claim): the
 # standard fp8 training recipe -- forward weights+activations in e4m3
