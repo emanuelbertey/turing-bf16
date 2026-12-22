@@ -1,0 +1,57 @@
+"""fp8/fp4 emulation vs fp16/tbf16 on a Turing GPU (run on the T4 / Colab).
+
+    python -m bench.lowprec
+
+Expectation, stated before measuring: sm_75 has no fp8/fp4 tensor cores, so
+the math is fp16 math plus quantize/dequantize overhead. fp8/fp4 should NOT
+beat native fp16 GEMM; the win to look for is weight bytes (1/2, 1/4 of bf16)
+and decode (M=1) bandwidth. If a row beats fp16, suspect the measurement.
+"""
+import time
+
+import torch
+
+import tbf16
+from tbf16.lowprec import prepare_weight_fp4, prepare_weight_fp8, scaled_linear_fp4, scaled_linear_fp8
+
+
+def bench(fn, iters=50):
+    for _ in range(10):
+        fn()
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t0) / iters * 1e3  # ms
+
+
+def main():
+    assert torch.cuda.is_available(), "needs a GPU (T4)"
+    print(torch.cuda.get_device_name(), torch.cuda.get_device_capability())
+    torch.manual_seed(0)
+    for M, K, N in [(4096, 4096, 4096), (512, 4096, 11008), (1, 4096, 4096), (1, 5120, 13824)]:
+        x = torch.randn(M, K, device="cuda").bfloat16()
+        w = (torch.randn(N, K, device="cuda") * K ** -0.5).bfloat16()
+        ref = x.double() @ w.double().t()
+        w16, ws = tbf16.prepare_weight(w)
+        p8 = prepare_weight_fp8(w.float(), "e4m3")
+        p4 = prepare_weight_fp4(w.float())
+        rows = [
+            ("fp16 native", lambda: x.half() @ w.half().t(), None),
+            ("tbf16 bf16", lambda: tbf16.scaled_linear(x, w16, ws), None),
+            ("fp8 e4m3 emu", lambda: scaled_linear_fp8(x.float(), p8), p8.nbytes),
+            ("fp4 e2m1 emu", lambda: scaled_linear_fp4(x.float(), p4), p4.nbytes),
+        ]
+        print(f"\nM={M} K={K} N={N}  weight bf16 {w.numel() * 2 / 1e6:.1f} MB")
+        for name, fn, nbytes in rows:
+            ms = bench(fn)
+            y = fn()
+            err = ((y.double() - ref).norm() / ref.norm()).item()
+            tf = 2 * M * K * N / ms / 1e9
+            extra = f"  weight {nbytes / 1e6:.1f} MB" if nbytes else ""
+            print(f"  {name:<14} {ms:8.3f} ms  {tf:6.1f} TFLOPS  rel err {err:.2e}{extra}")
+
+
+if __name__ == "__main__":
+    main()

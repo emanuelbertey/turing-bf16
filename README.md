@@ -168,6 +168,8 @@ are already on the GPU.
 | `tbf16.scaled_linear(x, w16, w_scale, bias=None)` | `x @ W^T + b` for bf16 `x`, inference. |
 | `tbf16.sdpa(q, k, v, attn_mask=None, is_causal=False, scale=None, enable_gqa=False)` | bf16 attention, inference. |
 | `tbf16.autograd.linear(x, w, b)`, `tbf16.autograd.sdpa(...)` | Differentiable versions. |
+| `tbf16.convert_fp8(model, fmt="e4m3", block=128)` / `tbf16.convert_fp4(model, block=128)` | Replace Linear layers with fp8 (e4m3/e5m2) or packed fp4 (e2m1) weight storage, block power-of-two scales, fp16 tensor-core math. Memory/bandwidth tradeoff, not a speedup (below). |
+| `tbf16.prepare_weight_fp8(w)` / `prepare_weight_fp4(w)`, `tbf16.scaled_linear_fp8(x, prep)` / `scaled_linear_fp4(x, prep)` | Lower-level fp8/fp4 linear. |
 | `tbf16.patch()` | Context manager that intercepts `F.linear`/SDPA without converting the model. Convenient, but caches an extra fp16 copy of the weights. |
 | `python -m tbf16` | Self-check. |
 
@@ -177,6 +179,32 @@ Environment variables:
   sync.
 - `TBF16_MIN_DIM` (default 128): in train mode, linear layers smaller than this in either
   dimension run as fp32.
+
+## fp8 / fp4 emulation (`convert_fp8` / `convert_fp4`)
+
+Turing tensor cores do fp16, int8 and int4 — **not fp8 or fp4**. There is no
+fp8/fp4 MMA on sm_75, and torch/cuBLAS/cuDNN have no fp8/fp4 GEMM kernel for
+it (`torch._scaled_mm` needs sm_89+). So `tbf16/lowprec.py` applies tbf16's
+strategy in reverse: weights are *stored* as fp8 (e4m3/e5m2, 1 byte) or packed
+fp4 (e2m1, half a byte) with one exact power-of-two scale per row-block
+(default 128 along K), activations are quantized the same way on the fly,
+blocks are dequantized to fp16 (normalized so the fp16 GEMM cannot overflow),
+and the GEMM runs on fp16 tensor cores with fp32 accumulation.
+
+```python
+tbf16.convert_fp8(model)            # e4m3; fmt="e5m2" also available
+tbf16.convert_fp4(model)            # packed e2m1
+```
+
+Honest limits: the math is fp16 math plus quantize/dequantize overhead, so
+this is **never faster than native fp16 GEMM** at the same shape. The win is
+memory and bandwidth — weights at 1/2 (fp8) or 1/4 (fp4) of bf16, which helps
+weight-bound decoding and fitting bigger models — at fp8/fp4 precision, not
+bf16 precision. Quantization is bit-identical to real CPU fp8/fp4 conversion
+(ml_dtypes `float8_e4m3fn`/`float8_e5m2`/`float4_e2m1fn`, verified in
+`tests/test_lowprec.py`); linear relative error vs fp64 on Gaussian data:
+e4m3 ~3.7e-2, e5m2 ~7.5e-2, e2m1 ~1.7e-1. GPU speed is unmeasured until
+`python -m bench.lowprec` runs on a T4.
 
 ## When to use it (and when not)
 
