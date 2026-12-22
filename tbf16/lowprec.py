@@ -13,6 +13,15 @@ Honest limit: the math is fp16 math, so this is never faster than native fp16
 GEMM at the same shape. The win is memory and bandwidth: weights occupy 1/2
 (fp8) or 1/4 (fp4) of bf16/fp16, which helps weight-bound decoding and lets
 bigger models fit. Precision is fp8/fp4 precision, not bf16 precision.
+
+Measured (CPU, Gaussian 256x4096 @ 4096x1024, linear rel err vs fp64):
+e4m3 block 128/64/32/16 all give 3.749% -- smaller blocks do NOT help fp8,
+because e4m3 error is relative (3 mantissa bits), not range-limited like
+int8; the same holds with channel scales, Student-t and sparse outliers.
+Optimal (non-power-of-two) scales only reach 3.55% at block 16, and keeping
+the top 5% of weights exact only 3.42%. What does help: not quantizing the
+activations (quantize_act=False, W8A16-style): 3.749% -> 2.65%, one GEMM
+instead of K/block, same 1 byte/weight. int8 blocks (below) reach 1.29%.
 """
 import math
 
@@ -198,24 +207,57 @@ def _lowprec_linear(x, prep, bias=None):
     return out.reshape(*shape[:-1], N).to(x.dtype)
 
 
-def scaled_linear_fp8(x, prep, bias=None):
-    """fp8 (e4m3/e5m2) linear: x quantized on the fly, W from prepare_weight_fp8."""
+@torch.autocast("cuda", enabled=False)
+def _weight_only_linear(x, prep, bias=None):
+    """y = x @ W^T + b, W stored fp8/fp4, x NOT quantized (W8A16-style).
+
+    Measured e4m3 linear rel err vs fp64: 2.65% vs 3.749% quantizing x too
+    (block size does not change either number; see module doc). One fp16
+    GEMM: x rows and dequantized W rows are scaled by exact powers of two
+    (amax into [0.5, 1)) so neither side can overflow fp16, fp32 output,
+    scales undone in fp32. Dequantized fp8/fp4 values are exact in fp16
+    after a power-of-two scale (<= 3 mantissa bits vs fp16's 10)."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1]).contiguous().float()
+    w = prep.dequantize()                                  # (N, K) fp32
+    def row_scale(t):
+        amax = t.abs().amax(dim=1)
+        mant, exp = torch.frexp(amax)
+        exp = torch.where(amax > 0, exp, torch.zeros_like(exp))
+        return t / torch.ldexp(torch.ones_like(amax), exp)[:, None], exp
+    xs, xe = row_scale(x2)
+    ws, we = row_scale(w)
+    c = xs.half() @ ws.half().t()                          # fp16 tensor cores
+    out = c.float() * torch.ldexp(torch.ones_like(c, dtype=torch.float32),
+                                  xe[:, None] + we[None, :])
+    if bias is not None:
+        out += bias.float()
+    return out.reshape(*shape[:-1], prep.shape[0]).to(x.dtype)
+
+
+def scaled_linear_fp8(x, prep, bias=None, quantize_act=True):
+    """fp8 (e4m3/e5m2) linear, W from prepare_weight_fp8. quantize_act=False
+    keeps x in fp16: measured 2.65% vs 3.749% linear rel err (e4m3, CPU)."""
+    if not quantize_act:
+        return _weight_only_linear(x, prep, bias)
     return _lowprec_linear(x, prep, bias)
 
 
-def scaled_linear_fp4(x, prep, bias=None):
-    """fp4 (e2m1) linear: x quantized on the fly, W from prepare_weight_fp4."""
+def scaled_linear_fp4(x, prep, bias=None, quantize_act=True):
+    """fp4 (e2m1) linear, W from prepare_weight_fp4. See scaled_linear_fp8."""
+    if not quantize_act:
+        return _weight_only_linear(x, prep, bias)
     return _lowprec_linear(x, prep, bias)
 
 
 class LinearFP8(nn.Module):
     """nn.Linear with fp8 weight storage, fp16 tensor-core math (see module doc)."""
 
-    def __init__(self, lin, fmt="e4m3", block=128):
+    def __init__(self, lin, fmt="e4m3", block=128, quantize_act=True):
         super().__init__()
         self.in_features, self.out_features = lin.in_features, lin.out_features
         prep = prepare_weight_fp8(lin.weight.data, fmt, block)
-        self.fmt, self.block = fmt, block
+        self.fmt, self.block, self.quantize_act = fmt, block, quantize_act
         self.register_buffer("codes", prep.codes)
         self.register_buffer("scale_exp", prep.scale_exp)
         self.bias = lin.bias
@@ -232,7 +274,7 @@ class LinearFP8(nn.Module):
         return self._prep().dequantize(torch.bfloat16)
 
     def forward(self, x):
-        return scaled_linear_fp8(x, self._prep(), self.bias)
+        return scaled_linear_fp8(x, self._prep(), self.bias, self.quantize_act)
 
     def extra_repr(self):
         return f"in_features={self.in_features}, out_features={self.out_features}, fmt={self.fmt}, block={self.block}"
@@ -241,8 +283,9 @@ class LinearFP8(nn.Module):
 class LinearFP4(LinearFP8):
     """nn.Linear with packed fp4 weight storage, fp16 tensor-core math."""
 
-    def __init__(self, lin, block=128):
+    def __init__(self, lin, block=128, quantize_act=True):
         nn.Module.__init__(self)
+        self.quantize_act = quantize_act
         self.in_features, self.out_features = lin.in_features, lin.out_features
         prep = prepare_weight_fp4(lin.weight.data, block)
         self.fmt, self.block = "e2m1", block
@@ -251,7 +294,7 @@ class LinearFP4(LinearFP8):
         self.bias = lin.bias
 
     def forward(self, x):
-        return scaled_linear_fp4(x, self._prep(), self.bias)
+        return scaled_linear_fp4(x, self._prep(), self.bias, self.quantize_act)
 
 
 def _convert_lowprec(model, make):
@@ -266,16 +309,16 @@ def _convert_lowprec(model, make):
     return model
 
 
-def convert_fp8(model, fmt="e4m3", block=128):
+def convert_fp8(model, fmt="e4m3", block=128, quantize_act=True):
     """Replace every nn.Linear with LinearFP8, in place. Unlike convert(), this
     is a precision/memory tradeoff, not a speedup: math stays fp16. Works on
     CPU too (reference/testing); on Turing the GEMMs use fp16 tensor cores."""
-    return _convert_lowprec(model, lambda lin: LinearFP8(lin, fmt, block))
+    return _convert_lowprec(model, lambda lin: LinearFP8(lin, fmt, block, quantize_act))
 
 
-def convert_fp4(model, block=128):
+def convert_fp4(model, block=128, quantize_act=True):
     """Replace every nn.Linear with LinearFP4 (packed e2m1), in place."""
-    return _convert_lowprec(model, lambda lin: LinearFP4(lin, block))
+    return _convert_lowprec(model, lambda lin: LinearFP4(lin, block, quantize_act))
 
 
 # --- fp8-class precision on int8 tensor cores -------------------------------

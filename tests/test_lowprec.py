@@ -163,10 +163,36 @@ def test_int8_vs_real_fp8_cpu():
     assert y1.shape == (1, 64) and torch.isfinite(y1).all()
 
 
+def test_e4m3_block_and_act():
+    """Smaller blocks do not improve e4m3 (relative error, 3 mantissa bits);
+    keeping activations in fp16 does: measured 3.749% -> 2.65% vs fp64."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    errs = {}
+    for block in (128, 64, 32, 16):
+        prep = prepare_weight_fp8(w, "e4m3", block)
+        errs[block] = rel_err(scaled_linear_fp8(x, prep), ref)
+    prep = prepare_weight_fp8(w, "e4m3", 128)
+    e_act = rel_err(scaled_linear_fp8(x, prep, quantize_act=False), ref)
+    print("e4m3 linear rel err vs fp64: " +
+          ", ".join(f"block {b} {e:.4f}" for b, e in errs.items()) +
+          f"; act fp16 {e_act:.4f}")
+    assert max(errs.values()) - min(errs.values()) < 0.001, errs
+    assert e_act < errs[128] * 0.8 and e_act < 0.03, (e_act, errs)
+    # huge/tiny activations and weights must not overflow the fp16 GEMM
+    y = scaled_linear_fp8(x * 1e30, prepare_weight_fp8(w * 1e-20, "e4m3"),
+                          quantize_act=False)
+    assert torch.isfinite(y).all()
+
+
 if __name__ == "__main__":
     test_vs_real_cpu()
     test_roundtrip_error()
     test_linear_vs_fp64()
     test_pack_and_convert()
     test_int8_vs_real_fp8_cpu()
+    test_e4m3_block_and_act()
     print("OK")
