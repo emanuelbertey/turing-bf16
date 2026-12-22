@@ -619,6 +619,79 @@ def convert_nvfp8(model, block=16, quantize_act=True):
     return _convert_lowprec(model, lambda lin: LinearNVFP8(lin, block, quantize_act))
 
 
+def fp8_to_nvfp8(prep, block=16):
+    """fp8 e4m3 weight (prepare_weight_fp8, e.g. block 128) -> NVFP8 block 16.
+
+    Exact transcode, no requantization: the e4m3 element codes are kept
+    as-is, each source block's power-of-two scale 2^s is split into the
+    NVFP8 fp32 global scale 2^g times an e4m3 block scale 2^(s-g) (powers
+    of two from 2^-9 to 2^8 are exact e4m3 values), repeated over the
+    block-16 sub-blocks. Dequantized values are bit-identical, so the
+    error vs the original weights does not change at all: converting
+    already-quantized fp8 to NVFP8 cannot recover precision the fp8
+    rounding already lost (direct NVFP8 from the original weights is
+    slightly better; see the NVFP8 numbers above). Only if the source
+    scale exponents span more than 17 octaves (no single global scale
+    fits every block scale in e4m3) does it fall back to dequantize +
+    requantize, which adds a second rounding.
+    """
+    assert prep.fmt == "e4m3", prep.fmt
+    assert prep.block % block == 0, (prep.block, block)
+    R, K = prep.shape
+    ratio = prep.block // block
+    # source scale exponent per NVFP8 block
+    s = prep.scale_exp.repeat_interleave(ratio, dim=1)[:, :math.ceil(K / block)]
+    codes = prep.codes
+    # blocks whose codes are all zero are zero under any scale: exclude
+    # them from the exponent range (their stored scale_exp is a dummy 0)
+    nb = s.shape[1]
+    pad = nb * block - K
+    c = F.pad(codes.long(), (0, pad)) if pad else codes.long()
+    nonzero = (c & 0x7F).reshape(R, nb, block).amax(dim=2) > 0
+    if nonzero.any():
+        s_min = int(s[nonzero].min())
+        s_max = int(s[nonzero].max())
+    else:
+        s_min = s_max = 0
+    if s_max - s_min > 17 or not -118 <= s_max <= 135:  # global 2^(s_max-8) must fit fp32
+        return prepare_weight_nvfp8(prep.dequantize(), block)
+    g = s_max - 8                       # largest block scale = 2^8, exact e4m3
+    pow2_idx = {int(math.log2(v)): i for i, v in enumerate(_TABLES["e4m3"])
+                if v > 0 and math.log2(v) == int(math.log2(v))}
+    lut = torch.zeros(18, dtype=torch.uint8, device=codes.device)
+    for e in range(-9, 9):
+        lut[e + 9] = pow2_idx[e]
+    scale_codes = torch.where(nonzero, lut[(s - g + 9).clamp(0, 17)],
+                              torch.zeros_like(s, dtype=torch.uint8))
+    out = _PreparedNVFP8.__new__(_PreparedNVFP8)
+    out.block, out.shape = block, prep.shape
+    out.codes = codes.clone()
+    out.scale_codes = scale_codes.contiguous()
+    out.global_scale = 2.0 ** g
+    return out
+
+
+def convert_fp8_to_nvfp8(model, block=16):
+    """Replace every LinearFP8 (e4m3) in model with LinearNVFP8, in place,
+    transcoding the stored fp8 weights exactly (see fp8_to_nvfp8)."""
+    for mod in list(model.modules()):
+        for cname, child in list(mod.named_children()):
+            if type(child) is LinearFP8 and child.fmt == "e4m3":
+                prep = fp8_to_nvfp8(child._prep(), block)
+                new = LinearNVFP8.__new__(LinearNVFP8)
+                nn.Module.__init__(new)
+                new.in_features, new.out_features = child.in_features, child.out_features
+                new.block, new.quantize_act = block, child.quantize_act
+                new.register_buffer("codes", prep.codes)
+                new.register_buffer("scale_codes", prep.scale_codes)
+                new.register_buffer("global_scale",
+                                    torch.tensor([prep.global_scale], dtype=torch.float32))
+                new.bias = child.bias
+                setattr(mod, cname, new)
+    return model
+
+
+
 # --- fp8-class precision on int8 tensor cores -------------------------------
 # Turing has no fp8 MMA, but it has int8 MMA at twice the fp16 rate (T4:
 # 130 TOPS int8 vs 65 TFLOPS fp16). So instead of storing fp8 and dequantizing

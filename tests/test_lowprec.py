@@ -10,11 +10,11 @@ tensor cores (sm_75 has no fp8/fp4 MMA, see tbf16/lowprec.py).
 import torch
 import torch.nn as nn
 
-from tbf16.lowprec import (convert_fp4, convert_fp8, convert_int8, convert_nvfp4, convert_nvfp8,
+from tbf16.lowprec import (convert_fp4, convert_fp8, convert_fp8_to_nvfp8, convert_int8, convert_nvfp4, convert_nvfp8,
                            dequantize_blocks, dequantize_int8_blocks, dequantize_nvfp4, dequantize_nvfp8,
                            pack_fp4, prepare_weight_fp4, prepare_weight_fp8,
                            prepare_weight_int8, prepare_weight_nvfp4, prepare_weight_nvfp8, quantize_blocks,
-                           quantize_int8_blocks, quantize_nvfp4, quantize_nvfp8, scaled_linear_fp4,
+                           fp8_to_nvfp8, quantize_int8_blocks, quantize_nvfp4, quantize_nvfp8, scaled_linear_fp4,
                            scaled_linear_fp8, scaled_linear_int8, scaled_linear_nvfp4, scaled_linear_nvfp8,
                            unpack_fp4)
 
@@ -259,6 +259,45 @@ def test_nvfp8():
     assert torch.isfinite(model(torch.randn(4, 256))).all()
 
 
+def test_fp8_to_nvfp8():
+    """fp8 e4m3 block-128 weights -> NVFP8 block-16: exact transcode.
+    Codes kept, scale split global x block; dequantized values identical,
+    so error vs fp64 before == after. Direct NVFP8 from the original
+    weights is slightly better: conversion cannot recover fp8 rounding."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    p8 = prepare_weight_fp8(w, "e4m3", 128)
+    pnv = fp8_to_nvfp8(p8)
+    assert torch.equal(pnv.codes, p8.codes)
+    assert torch.equal(pnv.dequantize(), p8.dequantize())
+    assert pnv.scale_codes.shape == (N, K // 16) and pnv.scale_codes.max() <= 126
+    e_before = rel_err(scaled_linear_fp8(x, p8, quantize_act=False), ref)
+    e_after = rel_err(scaled_linear_nvfp8(x, pnv, quantize_act=False), ref)
+    e_direct = rel_err(scaled_linear_nvfp8(x, prepare_weight_nvfp8(w),
+                                           quantize_act=False), ref)
+    print(f"fp8 b128 -> nvfp8 b16 linear rel err vs fp64 (W-only): "
+          f"before {e_before:.4f}, after {e_after:.4f}, "
+          f"direct nvfp8 {e_direct:.4f}; bytes {p8.nbytes} -> {pnv.nbytes}")
+    assert e_before == e_after and e_direct < e_after
+    # odd K, zero rows, and model-level conversion
+    w2 = torch.randn(8, 37)
+    w2[0] = 0
+    q8 = prepare_weight_fp8(w2, "e4m3", 128)
+    assert torch.equal(fp8_to_nvfp8(q8).dequantize(), q8.dequantize())
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_fp8(model, "e4m3", 128, quantize_act=False)
+    inp = torch.randn(4, 256)
+    y_before = model(inp)
+    convert_fp8_to_nvfp8(model)
+    from tbf16.lowprec import LinearNVFP8
+    assert all(type(m) is LinearNVFP8 for m in model if isinstance(m, nn.Linear) or hasattr(m, "codes"))
+    assert torch.equal(model(inp), y_before)
+
+
+
 def test_fp8_vs_int8_distributions():
     """fp8 e4m3 vs int8, same block/bytes, format level (fp64 on dequantized
     operands). int8 wins on Gaussian-like data (127 linear levels vs 3
@@ -308,5 +347,6 @@ if __name__ == "__main__":
     test_e4m3_block_and_act()
     test_nvfp4()
     test_nvfp8()
+    test_fp8_to_nvfp8()
     test_fp8_vs_int8_distributions()
     print("OK")
