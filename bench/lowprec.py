@@ -16,7 +16,8 @@ import torch
 
 import tbf16
 from tbf16.lowprec import (prepare_weight_fp4, prepare_weight_fp8, prepare_weight_int8,
-                            scaled_linear_fp4, scaled_linear_fp8, scaled_linear_int8)
+                            prepare_weight_nvfp4, scaled_linear_fp4, scaled_linear_fp8,
+                            scaled_linear_int8, scaled_linear_nvfp4)
 
 
 def bench(fn, iters=50):
@@ -42,12 +43,16 @@ def main():
         p8 = prepare_weight_fp8(w.float(), "e4m3")
         p4 = prepare_weight_fp4(w.float())
         p8i = prepare_weight_int8(w.float())
+        pnv = prepare_weight_nvfp4(w.float())
         rows = [
             ("fp16 native", lambda: x.half() @ w.half().t(), None),
             ("tbf16 bf16", lambda: tbf16.scaled_linear(x, w16, ws), None),
             ("fp8 e4m3 emu", lambda: scaled_linear_fp8(x.float(), p8), p8.nbytes),
             ("fp4 e2m1 emu", lambda: scaled_linear_fp4(x.float(), p4), p4.nbytes),
             ("fp8->int8", lambda: scaled_linear_int8(x.float(), p8i), p8i.nbytes),
+            ("nvfp4 emu", lambda: scaled_linear_nvfp4(x.float(), pnv), pnv.nbytes),
+            ("nvfp4 Wonly", lambda: scaled_linear_nvfp4(x.float(), pnv, quantize_act=False),
+             pnv.nbytes),
         ]
         print(f"\nM={M} K={K} N={N}  weight bf16 {w.numel() * 2 / 1e6:.1f} MB")
         for name, fn, nbytes in rows:

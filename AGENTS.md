@@ -16,7 +16,7 @@ scales are powers of two built from exponent bits, never `exp2`/`log2` approxima
 | `tbf16/autograd.py` | training: `ScaledLinearFn`, `ScaledSDPAFn` (torch efficient-attention ops), `FP32LinearFn`, `quantize_cols` |
 | `tbf16/conv.py` | scaled Conv1d/2d/3d on fp16 cuDNN (inference) |
 | `tbf16/convert.py` | `convert(model, train=...)`, `Linear` (inference), `TrainLinear`, SDPA routing |
-| `tbf16/lowprec.py` | fp8 (e4m3/e5m2) / fp4 (e2m1) emulation: block power-of-two scales, packed storage, fp16 GEMM. sm_75 has no fp8/fp4 MMA; never claim it beats fp16. Also fp8-class int8 path (`convert_int8`): int8 storage + `_int_mm`, ~3x less error than e4m3 CPU-measured; T4 speed unmeasured until bench.lowprec runs there |
+| `tbf16/lowprec.py` | fp8 (e4m3/e5m2) / fp4 (e2m1) emulation: block power-of-two scales, packed storage, fp16 GEMM. sm_75 has no fp8/fp4 MMA; never claim it beats fp16. Also fp8-class int8 path (`convert_int8`): int8 storage + `_int_mm`, ~3x less error than e4m3 CPU-measured (fp8 wins only extreme in-block dynamic range: sparse outliers b128, compensated channel scales); T4 speed unmeasured until bench.lowprec runs there. Also NVFP4 simulation (`convert_nvfp4`): e2m1 block 16 + e4m3 block scales + fp32 global, 0.5625 B/weight, 13.43% W+A / 9.51% W-only err vs fp4 17.65% CPU-measured |
 | `tbf16/patch.py` | `patch()` TorchFunctionMode (convenience; caches an fp16 weight copy) |
 | `tbf16/csrc/*.cu` | CUDA kernels, JIT-built by `tbf16/_ext.py` for sm_75 |
 | `tests/` | accuracy vs fp64 references (run on a GPU) |

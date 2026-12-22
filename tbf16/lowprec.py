@@ -321,6 +321,163 @@ def convert_fp4(model, block=128, quantize_act=True):
     return _convert_lowprec(model, lambda lin: LinearFP4(lin, block, quantize_act))
 
 
+# --- NVFP4 simulation -------------------------------------------------------
+# NVFP4 (NVIDIA, Blackwell) is e2m1 elements in blocks of 16 along K, one fp8
+# e4m3 scale per block, and one fp32 global scale per tensor:
+#   value = e2m1_code * e4m3_block_scale * global_scale
+#   global_scale = tensor_amax / (6 * 448), block scale ~= (block_amax / 6)
+#                  / global_scale, rounded to e4m3 (RNE, saturating).
+# Turing has no NVFP4 MMA either, so this simulates the format exactly
+# (storage: 0.5 byte/element + 1 scale byte per 16 + 4 global bytes =
+# 0.5625 byte/weight) and runs the GEMM in fp16 like the fp8/fp4 paths.
+# Measured (CPU, Gaussian 256x4096 @ 4096x1024, linear rel err vs fp64):
+# plain fp4 block-128 17.65%, fp4 block-16 power-of-two scales 15.92%,
+# NVFP4 13.43% quantizing weights+activations, 9.51% weights only
+# (quantize_act=False). Better than plain fp4, still far worse than fp8
+# e4m3 (3.75% / 2.65%) and int8 blocks (1.29%): 1 mantissa bit is 1 bit.
+# The win vs fp8/int8 is bytes: 0.5625 vs 1 byte/weight.
+
+def _nearest_mag(mag, fmt):
+    """Round non-negative float64 magnitudes to the format table, RNE.
+    Returns (magnitude index, dequantized value). Saturates at format max."""
+    table = _table(fmt, mag.device)
+    idx = torch.searchsorted(table, mag.contiguous()).clamp(1, len(table) - 1)
+    lo, hi = table[idx - 1], table[idx]
+    pick_hi = (mag - lo > hi - mag) | ((mag - lo == hi - mag) & (idx % 2 == 1))
+    mag_idx = torch.where(pick_hi, idx, idx - 1)
+    return mag_idx, torch.where(pick_hi, hi, lo)
+
+
+def quantize_nvfp4(x, block=16):
+    """(R, K) float -> (packed e2m1 codes (R, ceil(K/2)), e4m3 block-scale
+    codes uint8 (R, ceil(K/block)), global_scale float).
+
+    Faithful NVFP4: block=16, per-block e4m3 scale, per-tensor fp32 global
+    scale. Scale codes are real e4m3fn encodings (magnitude index == encoding
+    bits for e4m3fn, NaN code 127 never emitted)."""
+    assert x.dim() == 2
+    R, K = x.shape
+    nb = math.ceil(K / block)
+    pad = nb * block - K
+    xf = x.double()
+    if pad:
+        xf = F.pad(xf, (0, pad))
+    xb = xf.reshape(R, nb, block)
+    amax = xb.abs().amax(dim=2)                            # (R, nb)
+    tensor_amax = xf.abs().max()
+    if tensor_amax == 0:
+        global_scale = 1.0
+        scale_codes = torch.zeros((R, nb), dtype=torch.uint8, device=x.device)
+        codes = torch.zeros((R, nb * block), dtype=torch.uint8, device=x.device)
+        return pack_fp4(codes[:, :K]), scale_codes, global_scale
+    # fp32 global scale, as stored; use the stored value for all math below
+    global_scale = float((tensor_amax.detach() / (6.0 * 448.0)).float())
+    desired = (amax / 6.0) / global_scale                  # e4m3 scale values
+    scale_idx, scale_val = _nearest_mag(desired, "e4m3")
+    scale_codes = scale_idx.to(torch.uint8)
+    eff = scale_val * global_scale                         # (R, nb)
+    scaled = torch.where(eff[:, :, None] > 0,
+                         xb / torch.where(eff > 0, eff, torch.ones_like(eff))[:, :, None],
+                         torch.zeros_like(xb))
+    mag_idx, _ = _nearest_mag(scaled.abs(), "e2m1")
+    codes = (mag_idx | ((scaled < 0).long() << 3)).to(torch.uint8)
+    return pack_fp4(codes.reshape(R, nb * block)[:, :K]), scale_codes, global_scale
+
+
+def dequantize_nvfp4(packed, scale_codes, global_scale, K, block=16,
+                     dtype=torch.float32):
+    """Inverse of quantize_nvfp4: packed codes + scales -> (R, K) float."""
+    codes = unpack_fp4(packed, K)
+    R = codes.shape[0]
+    nb = scale_codes.shape[1]
+    pad = nb * block - K
+    c = codes.long()
+    if pad:
+        c = F.pad(c, (0, pad))
+    table4 = _table("e2m1", codes.device)
+    mag = table4[c & 0x7]
+    vals = torch.where(c >> 3 > 0, -mag, mag).reshape(R, nb, block)
+    table8 = _table("e4m3", codes.device)
+    eff = table8[scale_codes.long()] * global_scale   # float or 0-d tensor
+    vals = vals * eff[:, :, None]
+    return vals.reshape(R, nb * block)[:, :K].to(dtype)
+
+
+class _PreparedNVFP4:
+    """NVFP4 weight: packed e2m1 codes + e4m3 block scales + fp32 global."""
+
+    def __init__(self, w, block=16):
+        self.block, self.shape = block, w.shape
+        self.codes, self.scale_codes, self.global_scale = \
+            quantize_nvfp4(w.contiguous(), block)
+
+    def dequantize(self, dtype=torch.float32):
+        return dequantize_nvfp4(self.codes, self.scale_codes, self.global_scale,
+                                self.shape[1], self.block, dtype)
+
+    @property
+    def nbytes(self):
+        return self.codes.numel() + self.scale_codes.numel() + 4
+
+
+def prepare_weight_nvfp4(w, block=16):
+    """nn.Linear weight (N, K) -> NVFP4 storage (0.5625 byte/weight). Once."""
+    return _PreparedNVFP4(w, block)
+
+
+def scaled_linear_nvfp4(x, prep, bias=None, quantize_act=True):
+    """NVFP4 linear, W from prepare_weight_nvfp4. quantize_act=True (default,
+    real NVFP4 W4A4) also quantizes x per row to NVFP4; False keeps x in
+    fp16. Measured 13.43% vs 9.51% linear rel err vs fp64 (Gaussian, CPU).
+    Math is one fp16 GEMM on dequantized values (see _weight_only_linear)."""
+    if quantize_act:
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1]).contiguous()
+        packed, scale_codes, gs = quantize_nvfp4(x2, prep.block)
+        x = dequantize_nvfp4(packed, scale_codes, gs, shape[-1], prep.block,
+                             dtype=torch.float32).reshape(shape)
+    return _weight_only_linear(x, prep, bias)
+
+
+class LinearNVFP4(nn.Module):
+    """nn.Linear with NVFP4 weight storage, fp16 tensor-core math."""
+
+    def __init__(self, lin, block=16, quantize_act=True):
+        super().__init__()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+        prep = prepare_weight_nvfp4(lin.weight.data, block)
+        self.block, self.quantize_act = block, quantize_act
+        self.register_buffer("codes", prep.codes)
+        self.register_buffer("scale_codes", prep.scale_codes)
+        self.register_buffer("global_scale",
+                             torch.tensor([prep.global_scale], dtype=torch.float32))
+        self.bias = lin.bias
+
+    def _prep(self):
+        p = _PreparedNVFP4.__new__(_PreparedNVFP4)
+        p.block = self.block
+        p.shape = (self.out_features, self.in_features)
+        p.codes, p.scale_codes = self.codes, self.scale_codes
+        p.global_scale = self.global_scale[0]   # 0-d tensor: no host sync
+        return p
+
+    @property
+    def weight(self):
+        return self._prep().dequantize(torch.bfloat16)
+
+    def forward(self, x):
+        return scaled_linear_nvfp4(x, self._prep(), self.bias, self.quantize_act)
+
+    def extra_repr(self):
+        return f"in_features={self.in_features}, out_features={self.out_features}, block={self.block}"
+
+
+def convert_nvfp4(model, block=16, quantize_act=True):
+    """Replace every nn.Linear with LinearNVFP4, in place. Simulated NVFP4:
+    0.5625 byte/weight, fp16 math on Turing (no NVFP4 MMA on sm_75)."""
+    return _convert_lowprec(model, lambda lin: LinearNVFP4(lin, block, quantize_act))
+
+
 # --- fp8-class precision on int8 tensor cores -------------------------------
 # Turing has no fp8 MMA, but it has int8 MMA at twice the fp16 rate (T4:
 # 130 TOPS int8 vs 65 TFLOPS fp16). So instead of storing fp8 and dequantizing
@@ -335,6 +492,18 @@ def convert_fp4(model, block=128, quantize_act=True):
 # a block. The tradeoff vs fp8: no wide dynamic range inside a block, so a
 # block with one huge outlier crushes its small values (fp8 keeps relative
 # precision). Per-block scales bound that to one block.
+# fp8 vs int8 by distribution (CPU, 256x4096 @ 4096x1024, linear rel err vs
+# fp64, format level; tests/test_lowprec.py): Gaussian both b128 fp8 3.75%
+# int8 1.29%, W-only 2.66% vs 0.91%; int8 b16 1.04%/0.73%. Student-t3,
+# Laplace, lognormal, loguniform 1e-6..1: int8 still wins. fp8 wins only
+# with extreme in-block dynamic range where small values matter equally:
+# sparse outliers 0.1% x100 at b128 fp8 3.51% vs int8 4.68% (W-only 2.77%
+# vs 3.29%), but int8 b16 recovers (1.65%). Compensated per-channel scales
+# 1e-2..1e2: fp8 3.79% vs int8 95.4% (int8 crushes small channels; fp8
+# relative precision survives). Why int8 usually wins: inside a block
+# normalized by amax, int8 has 127 linear levels (step amax/127) while e4m3
+# has 3 mantissa bits (relative step up to 1/8). fp8's exponent only pays
+# when values span many octaves inside one block.
 # Speed limit, honest: per-block GEMMs (K/block launches) plus activation
 # quantization overhead; whether it beats fp16/tbf16 on a T4 is measured by
 # bench/lowprec.py, not assumed. torch._int_mm on CUDA needs M > 16 and

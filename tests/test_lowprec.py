@@ -10,11 +10,13 @@ tensor cores (sm_75 has no fp8/fp4 MMA, see tbf16/lowprec.py).
 import torch
 import torch.nn as nn
 
-from tbf16.lowprec import (convert_fp4, convert_fp8, convert_int8, dequantize_blocks,
-                           dequantize_int8_blocks, pack_fp4, prepare_weight_fp4,
-                           prepare_weight_fp8, prepare_weight_int8, quantize_blocks,
-                           quantize_int8_blocks, scaled_linear_fp4, scaled_linear_fp8,
-                           scaled_linear_int8, unpack_fp4)
+from tbf16.lowprec import (convert_fp4, convert_fp8, convert_int8, convert_nvfp4,
+                           dequantize_blocks, dequantize_int8_blocks, dequantize_nvfp4,
+                           pack_fp4, prepare_weight_fp4, prepare_weight_fp8,
+                           prepare_weight_int8, prepare_weight_nvfp4, quantize_blocks,
+                           quantize_int8_blocks, quantize_nvfp4, scaled_linear_fp4,
+                           scaled_linear_fp8, scaled_linear_int8, scaled_linear_nvfp4,
+                           unpack_fp4)
 
 try:
     import ml_dtypes
@@ -188,6 +190,81 @@ def test_e4m3_block_and_act():
     assert torch.isfinite(y).all()
 
 
+def test_nvfp4():
+    """NVFP4 simulation: e2m1 block 16, e4m3 block scales, fp32 global scale.
+    Measured Gaussian 256x4096 @ 4096x1024 vs fp64: 13.43% W+A, 9.51% W-only,
+    vs plain fp4 block-128 17.65% and fp4 block-16 pow2 scales 15.92%."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    prep = prepare_weight_nvfp4(w)
+    e_both = rel_err(scaled_linear_nvfp4(x, prep), ref)
+    e_w = rel_err(scaled_linear_nvfp4(x, prep, quantize_act=False), ref)
+    e_fp4 = rel_err(scaled_linear_fp4(x, prepare_weight_fp4(w)), ref)
+    print(f"nvfp4 linear rel err vs fp64: W+A {e_both:.4f}, W-only {e_w:.4f}, "
+          f"plain fp4 {e_fp4:.4f}; weight bytes {prep.nbytes} "
+          f"({prep.nbytes / w.numel():.4f}/weight) vs bf16 {w.numel() * 2}")
+    assert e_both < e_fp4 and e_both < 0.16 and e_w < 0.11, (e_both, e_w, e_fp4)
+    assert abs(prep.nbytes / w.numel() - 0.5625) < 0.001
+    # global scale formula and scale codes are real e4m3fn encodings
+    packed, scale_codes, gs = quantize_nvfp4(w)
+    assert gs == float((w.abs().max().double() / (6 * 448)).float())
+    assert scale_codes.max() <= 126  # 127 is e4m3fn NaN, never emitted
+    if ml_dtypes is not None:
+        real = scale_codes.numpy().view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+        from tbf16.lowprec import _table
+        ours = _table("e4m3", "cpu")[scale_codes.long()].numpy()
+        assert np.array_equal(real, ours.astype(np.float32))
+    # zero tensor and odd K roundtrip
+    p0, s0, g0 = quantize_nvfp4(torch.zeros(4, 37))
+    assert torch.equal(dequantize_nvfp4(p0, s0, g0, 37), torch.zeros(4, 37))
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_nvfp4(model)
+    assert torch.isfinite(model(torch.randn(4, 256))).all()
+
+
+def test_fp8_vs_int8_distributions():
+    """fp8 e4m3 vs int8, same block/bytes, format level (fp64 on dequantized
+    operands). int8 wins on Gaussian-like data (127 linear levels vs 3
+    mantissa bits); fp8 wins only when the dynamic range inside a block is
+    extreme and small values matter as much as large ones (sparse outliers
+    at block 128, compensated per-channel scales). Block 16 rescues int8
+    for outliers. Measured 256x4096 @ 4096x1024 in lowprec.py docstring."""
+    torch.manual_seed(0)
+    M, K, N = 128, 2048, 512
+
+    def errs(x, w, block):
+        ref = x.double() @ w.double().t()
+        x8 = dequantize_blocks(*quantize_blocks(x, "e4m3", block), "e4m3", block)
+        w8 = prepare_weight_fp8(w, "e4m3", block).dequantize()
+        xi = dequantize_int8_blocks(*quantize_int8_blocks(x, block), block)
+        wi = prepare_weight_int8(w, block).dequantize()
+        return (rel_err(x8.double() @ w8.double().t(), ref),
+                rel_err(xi.double() @ wi.double().t(), ref),
+                rel_err(x.double() @ w8.double().t(), ref),
+                rel_err(x.double() @ wi.double().t(), ref))
+
+    x, w = torch.randn(M, K), torch.randn(N, K) * K ** -0.5
+    f8, i8, f8w, i8w = errs(x, w, 128)
+    print(f"gauss b128 both fp8 {f8:.4f} int8 {i8:.4f}; W-only fp8 {f8w:.4f} int8 {i8w:.4f}")
+    assert i8 < f8 / 2 and i8w < f8w / 2
+    xo, wo = x.clone(), w.clone()
+    xo[torch.rand(M, K) < 0.001] *= 100
+    wo[torch.rand(N, K) < 0.001] *= 100
+    f8, i8, _, _ = errs(xo, wo, 128)
+    f8s, i8s, _, _ = errs(xo, wo, 16)
+    print(f"outliers 0.1%x100 both: b128 fp8 {f8:.4f} int8 {i8:.4f}; "
+          f"b16 fp8 {f8s:.4f} int8 {i8s:.4f}")
+    assert f8 < i8 and i8s < f8s  # fp8 wins big blocks, int8 wins small
+    cs = 10 ** torch.empty(K).uniform_(-2, 2)  # compensated channel scales
+    f8, i8, f8w, i8w = errs(torch.randn(M, K) * cs, torch.randn(N, K) * K ** -0.5 / cs, 128)
+    print(f"channel-comp 1e-2..1e2 b128 both fp8 {f8:.4f} int8 {i8:.4f}; "
+          f"W-only fp8 {f8w:.4f} int8 {i8w:.4f}")
+    assert f8 < 0.10 and i8 > 0.5 and f8w < i8w / 10
+
+
 if __name__ == "__main__":
     test_vs_real_cpu()
     test_roundtrip_error()
@@ -195,4 +272,6 @@ if __name__ == "__main__":
     test_pack_and_convert()
     test_int8_vs_real_fp8_cpu()
     test_e4m3_block_and_act()
+    test_nvfp4()
+    test_fp8_vs_int8_distributions()
     print("OK")
