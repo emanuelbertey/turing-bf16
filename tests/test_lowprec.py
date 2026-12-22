@@ -23,7 +23,10 @@ from tbf16.lowprec import (convert_fp4, convert_fp8, convert_fp8_to_nvfp8, conve
                            LinearSimTrain, convert_train_int8_fp16scale, convert_train_mxfp8,
                            convert_int4_fp16scale, dequantize_int4_fp16scale_blocks,
                            prepare_weight_int4_fp16scale, quantize_int4_fp16scale_blocks,
-                           scaled_linear_int4_fp16scale, unpack_int4)
+                           scaled_linear_int4_fp16scale, unpack_int4,
+                           convert_int4_asym, dequantize_int4_asym_blocks,
+                           prepare_weight_int4_asym, quantize_int4_asym_blocks,
+                           scaled_linear_int4_asym)
 
 try:
     import ml_dtypes
@@ -476,6 +479,57 @@ def test_int4_fp16scale():
     assert y1.shape == (1, 64) and torch.isfinite(y1).all()
 
 
+def test_int4_asym():
+    """Asymmetric int4+clip block 16, activations int8+fp16scale block 32.
+    Measured Gaussian 256x4096 @ 4096x1024 vs fp64: symmetric mixed
+    8.56%, asymmetric min-max 6.96%, asymmetric+clip 6.76% (W-only
+    6.74%) at 0.65625 B/w; block 32 asym+clip 7.82% at 0.578125 B/w."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    xq = dequantize_int8_fp16scale_blocks(
+        *quantize_int8_fp16scale_blocks(x, 32), 32)
+    e_sym = rel_err(xq @ prepare_weight_int4_fp16scale(w, 16).dequantize().t(), ref)
+    errs = {}
+    for name, block, clip in [("asym", 16, False), ("asym+clip", 16, True),
+                              ("asym+clip32", 32, True)]:
+        prep = prepare_weight_int4_asym(w, block, clip)
+        errs[name] = (rel_err(scaled_linear_int4_asym(x, prep), ref),
+                      rel_err(scaled_linear_int4_asym(x, prep, quantize_act=False), ref),
+                      prep.nbytes / w.numel())
+    print(f"int4 asym linear rel err vs fp64: sym mixed {e_sym:.4f}, " +
+          ", ".join(f"{n} W-int4/A-int8 {e[0]:.4f} W-only {e[1]:.4f} {e[2]:.5f} B/w"
+                    for n, e in errs.items()))
+    assert errs["asym+clip"][0] < errs["asym"][0] < e_sym
+    assert errs["asym+clip"][0] < 0.075 and errs["asym+clip"][1] < 0.075
+    assert abs(errs["asym+clip"][2] - 0.65625) < 0.001
+    assert abs(errs["asym+clip32"][2] - 0.578125) < 0.001
+    # exactness vs fp64 on the same quantized operands (zero correction)
+    prep = prepare_weight_int4_asym(w, 16)
+    y = scaled_linear_int4_asym(x, prep)
+    eq = rel_err(y, xq.double() @ prep.dequantize().double().t())
+    assert eq < 1e-5, eq
+    y4 = scaled_linear_int4_asym(x, prep, quantize_act="int4_asym")
+    xq4 = dequantize_int4_asym_blocks(*quantize_int4_asym_blocks(x, 16), K, 16)
+    assert rel_err(y4, xq4.double() @ prep.dequantize().double().t()) < 1e-5
+    # packed shapes incl. odd K, fp16 scales, zero/constant blocks exact
+    packed, scales, zeros = quantize_int4_asym_blocks(torch.randn(4, 37), 16)
+    assert packed.shape == (4, 19) and scales.shape == (4, 3)
+    assert zeros.shape == (4, 2) and scales.dtype == torch.float16
+    for c in (0.0, 2.5, -2.5):
+        p, s, z = quantize_int4_asym_blocks(torch.full((2, 37), c), 16)
+        dq = dequantize_int4_asym_blocks(p, s, z, 37, 16)
+        assert (dq - c).abs().max() < 1e-3, (c, dq)
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_int4_asym(model)
+    assert torch.isfinite(model(torch.randn(4, 256))).all()
+    y1 = scaled_linear_int4_asym(torch.randn(1, 256),
+                                 prepare_weight_int4_asym(torch.randn(64, 256)))
+    assert y1.shape == (1, 64) and torch.isfinite(y1).all()
+
+
 def test_train_sim():
     """Training simulation: MXFP8 e4m3 fwd / e5m2 bwd vs int8+fp16scale.
     Measured CPU Gaussian M=256 K=4096 N=1024 vs fp64: MXFP8 recipe fwd
@@ -543,6 +597,7 @@ if __name__ == "__main__":
     test_mxfp8()
     test_int8_fp16scale()
     test_int4_fp16scale()
+    test_int4_asym()
     test_train_sim()
     test_fp8_vs_int8_distributions()
     print("OK")

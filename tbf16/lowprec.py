@@ -1306,6 +1306,207 @@ def convert_int4_fp16scale(model, block=16, quantize_act=True):
     return _convert_lowprec(model, lambda lin: LinearInt4FP16Scale(lin, block, quantize_act))
 
 
+# --- int4 asymmetric + clip, fp16 scale + packed zero-point per block -----
+# Symmetric int4 above centers its 15 levels on zero and sizes them by the
+# block amax. Asymmetric uses all 16 unsigned codes [0, 15] between the
+# block's real min and max: value = scale * (code - zero), scale fp16,
+# zero a 4-bit point packed two per byte (0.5 code + 2/16 scale + 0.5/16
+# zero = 0.65625 B/weight at block 16). clip=True additionally searches a
+# per-block shrink of the [min, max] interval (alphas below, interval
+# shrunk symmetrically) and keeps the candidate with least block MSE, so
+# one outlier value stops sizing every level. Measured (CPU, Gaussian
+# 256x4096 @ 4096x1024, linear rel err vs fp64, weights int4 block 16 +
+# activations int8+fp16scale block 32): symmetric 8.56%, asymmetric
+# min-max 6.96%, asymmetric+clip 6.76% (weights-only 6.74%); block 32
+# asymmetric+clip 7.82% at 0.578125 B/weight. Same value-exact simulation
+# caveat as symmetric int4: torch has no int4 GEMM, CUDA unpacks codes to
+# int8 _int_mm (int8 cores, NOT int4 MMA speed); a real int4 kernel must
+# also apply the zero-point correction fused per block (here it is the
+# exact integer term zero * rowsum(act codes), subtracted per block).
+
+_CLIP_ALPHAS = (1.0, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84,
+                0.82, 0.80, 0.75, 0.70)
+
+
+def quantize_int4_asym_blocks(x, block=16, clip=True):
+    """(R, K) float -> (packed unsigned int4 codes (R, ceil(K/2)), scales
+    fp16 (R, ceil(K/block)), packed zero-points uint8 (R, ceil(nb/2))).
+    value = scale * (code - zero) per block; clip searches interval
+    shrink by block MSE (see section comment)."""
+    assert x.dim() == 2
+    R, K = x.shape
+    nb = math.ceil(K / block)
+    pad = nb * block - K
+    xf = x.float()
+    if pad:
+        xf = F.pad(xf, (0, pad), mode="replicate")
+    xb = xf.reshape(R, nb, block)
+    mn, mx = xb.amin(dim=2), xb.amax(dim=2)
+    best = None
+    for alpha in _CLIP_ALPHAS if clip else (1.0,):
+        shrink = (mx - mn) * (1.0 - alpha) / 2.0
+        lo, hi = mn + shrink, mx - shrink
+        scales = ((hi - lo) / 15.0).half()      # stored fp16, used as stored
+        sf = scales.float()
+        safe = torch.where(sf > 0, sf, torch.ones_like(sf))
+        zeros = torch.round(-lo / safe).clamp(0, 15)
+        codes = torch.round(xb / safe[:, :, None] + zeros[:, :, None]).clamp(0, 15)
+        # constant block: range 0, park the value at code 15 (or 1 if
+        # negative) against zero 8 with scale |c|/7, exact up to fp16
+        const = (mx == mn) & (mn != 0)
+        if bool(const.any()):
+            c = mn
+            scales = torch.where(const, (c.abs() / 7.0).half(), scales)
+            zeros = torch.where(const, torch.full_like(zeros, 8.0), zeros)
+            codes = torch.where(
+                const[:, :, None],
+                torch.where(c[:, :, None] > 0, 15.0, 1.0).expand_as(codes), codes)
+        dq = (codes - zeros[:, :, None]) * scales.float()[:, :, None]
+        mse = ((dq - xb) ** 2).mean(dim=2)
+        if best is None:
+            best = (mse, codes, scales, zeros)
+        else:
+            better = mse < best[0]
+            best = (torch.where(better, mse, best[0]),
+                    torch.where(better[:, :, None], codes, best[1]),
+                    torch.where(better, scales, best[2]),
+                    torch.where(better, zeros, best[3]))
+    _, codes, scales, zeros = best
+    codes = codes.reshape(R, nb * block)[:, :K].to(torch.uint8)
+    return pack_fp4(codes), scales, pack_fp4(zeros.to(torch.uint8))
+
+
+def dequantize_int4_asym_blocks(packed, scales, zeros_packed, K, block=16,
+                                dtype=torch.float32):
+    """Inverse of quantize_int4_asym_blocks."""
+    codes = unpack_fp4(packed, K).float()
+    zeros = unpack_fp4(zeros_packed, scales.shape[1]).float()
+    R, nb = codes.shape[0], scales.shape[1]
+    pad = nb * block - K
+    if pad:
+        codes = F.pad(codes, (0, pad))
+    vals = (codes.reshape(R, nb, block) - zeros[:, :, None]) \
+        * scales.float()[:, :, None]
+    return vals.reshape(R, nb * block)[:, :K].to(dtype)
+
+
+class _PreparedInt4Asym:
+    """Asymmetric int4 weight: packed codes + fp16 scales + packed zeros."""
+
+    def __init__(self, w, block=16, clip=True):
+        self.block, self.shape = block, w.shape
+        self.codes, self.scales, self.zeros = \
+            quantize_int4_asym_blocks(w.contiguous(), block, clip)
+
+    def dequantize(self, dtype=torch.float32):
+        return dequantize_int4_asym_blocks(
+            self.codes, self.scales, self.zeros, self.shape[1], self.block, dtype)
+
+    @property
+    def nbytes(self):
+        return self.codes.numel() + self.scales.numel() * 2 + self.zeros.numel()
+
+
+def prepare_weight_int4_asym(w, block=16, clip=True):
+    """nn.Linear weight (N, K) -> asymmetric int4 codes + fp16 scales +
+    packed zero-points (0.65625 B/weight at block 16)."""
+    return _PreparedInt4Asym(w, block, clip)
+
+
+@torch.autocast("cuda", enabled=False)
+def scaled_linear_int4_asym(x, prep, bias=None, quantize_act=True,
+                            act_block=32):
+    """y = x @ W^T + b: weights asymmetric int4+clip (block 16), exact
+    per-block integer GEMM with the zero-point correction subtracted in
+    int32, scales undone in fp32. quantize_act=True (default) quantizes
+    activations int8+fp16scale per act_block (measured 6.76% vs fp64,
+    CPU Gaussian); "int4_asym" quantizes them asymmetric int4 too;
+    False keeps x fp16 (weights-only, 6.74%). Simulation of operand
+    values only: CUDA unpacks to int8 _int_mm, not int4 MMA speed."""
+    if not quantize_act:
+        return _weight_only_linear(x, prep, bias)
+    block = prep.block
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1]).contiguous()
+    M, K = x2.shape
+    N = prep.shape[0]
+    w_codes = unpack_fp4(prep.codes, K).to(torch.int8)   # unsigned [0, 15]
+    w_zeros = unpack_fp4(prep.zeros, prep.scales.shape[1]).int()
+    if quantize_act == "int4_asym":
+        x_packed, x_scales, x_zeros_p = quantize_int4_asym_blocks(x2, block)
+        x_codes = unpack_fp4(x_packed, K).to(torch.int8)
+        x_zeros = unpack_fp4(x_zeros_p, x_scales.shape[1]).int()
+        act_of = lambda b: b
+    else:
+        assert act_block % block == 0, "act_block must be a multiple of block"
+        x_codes, x_scales = quantize_int8_fp16scale_blocks(x2, act_block)
+        x_zeros = None
+        act_of = lambda b: b * block // act_block
+    out = torch.zeros((M, N), device=x.device, dtype=torch.float32)
+    for b in range(prep.scales.shape[1]):
+        k0, k1 = b * block, min(K, (b + 1) * block)
+        xb = x_codes[:, k0:k1].contiguous()
+        wb = w_codes[:, k0:k1]                          # (N, kb)
+        if x.is_cuda and M > 16 and (k1 - k0) % 8 == 0 and N % 8 == 0:
+            c = torch._int_mm(xb, wb.t()).int()         # int8 cores, int32 out
+        else:
+            c = xb.int() @ wb.int().t()                 # CPU / small-M: same math
+        # sum (xa - za)(xw - zw) from sum xa*xw, exact in int32
+        c = c - w_zeros[None, :, b] * xb.int().sum(dim=1)[:, None]
+        if x_zeros is not None:
+            za = x_zeros[:, b][:, None]
+            c = c - za * wb.int().sum(dim=1)[None, :] \
+                + (k1 - k0) * za * w_zeros[None, :, b]
+        out += c.float() * x_scales[:, act_of(b)].float()[:, None] \
+            * prep.scales[:, b].float()[None, :]
+    if bias is not None:
+        out += bias.float()
+    return out.reshape(*shape[:-1], N).to(x.dtype)
+
+
+class LinearInt4Asym(nn.Module):
+    """nn.Linear with asymmetric int4+clip weight storage (block 16)."""
+
+    def __init__(self, lin, block=16, quantize_act=True, act_block=32):
+        super().__init__()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+        prep = prepare_weight_int4_asym(lin.weight.data, block)
+        self.block, self.quantize_act, self.act_block = block, quantize_act, act_block
+        self.register_buffer("codes", prep.codes)
+        self.register_buffer("scales", prep.scales)
+        self.register_buffer("zeros", prep.zeros)
+        self.bias = lin.bias
+
+    def _prep(self):
+        p = _PreparedInt4Asym.__new__(_PreparedInt4Asym)
+        p.block = self.block
+        p.shape = (self.out_features, self.in_features)
+        p.codes, p.scales, p.zeros = self.codes, self.scales, self.zeros
+        return p
+
+    @property
+    def weight(self):
+        return self._prep().dequantize(torch.bfloat16)
+
+    def forward(self, x):
+        return scaled_linear_int4_asym(x, self._prep(), self.bias,
+                                       self.quantize_act, self.act_block)
+
+    def extra_repr(self):
+        return (f"in_features={self.in_features}, "
+                f"out_features={self.out_features}, block={self.block}")
+
+
+def convert_int4_asym(model, block=16, quantize_act=True, act_block=32):
+    """Replace every nn.Linear with LinearInt4Asym, in place. Weights
+    asymmetric int4+clip block 16 (0.65625 byte/weight), activations
+    int8+fp16scale by default: measured 6.76% linear rel err vs fp64
+    (CPU Gaussian), vs symmetric int4 mixed 8.56%. Value simulation of
+    the Turing int4 MMA operand shape, no int4 speed claim from torch."""
+    return _convert_lowprec(
+        model, lambda lin: LinearInt4Asym(lin, block, quantize_act, act_block))
+
+
 # --- training simulation: MXFP8 e4m3 fwd / e5m2 bwd, int8+fp16scale -------
 # Algorithm-compatibility simulation only (CPU here, no speed claim): the
 # standard fp8 training recipe -- forward weights+activations in e4m3
