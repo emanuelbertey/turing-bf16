@@ -16,7 +16,10 @@ from tbf16.lowprec import (convert_fp4, convert_fp8, convert_fp8_to_nvfp8, conve
                            prepare_weight_int8, prepare_weight_nvfp4, prepare_weight_nvfp8, quantize_blocks,
                            fp8_to_nvfp8, quantize_int8_blocks, quantize_nvfp4, quantize_nvfp8, scaled_linear_fp4,
                            scaled_linear_fp8, scaled_linear_int8, scaled_linear_nvfp4, scaled_linear_nvfp8,
-                           unpack_fp4)
+                           unpack_fp4, convert_mxfp8, dequantize_mxfp8, prepare_weight_mxfp8,
+                           quantize_mxfp8, scaled_linear_mxfp8, convert_int8_fp16scale,
+                           dequantize_int8_fp16scale_blocks, prepare_weight_int8_fp16scale,
+                           quantize_int8_fp16scale_blocks, scaled_linear_int8_fp16scale)
 
 try:
     import ml_dtypes
@@ -297,7 +300,6 @@ def test_fp8_to_nvfp8():
     assert torch.equal(model(inp), y_before)
 
 
-
 def test_fp8_vs_int8_distributions():
     """fp8 e4m3 vs int8, same block/bytes, format level (fp64 on dequantized
     operands). int8 wins on Gaussian-like data (127 linear levels vs 3
@@ -338,6 +340,91 @@ def test_fp8_vs_int8_distributions():
     assert f8 < 0.10 and i8 > 0.5 and f8w < i8w / 10
 
 
+def test_mxfp8():
+    """MXFP8 simulation: e4m3 block 32, e8m0 scale byte, no global scale.
+    Measured Gaussian 256x4096 @ 4096x1024 vs fp64: OCP rounding (block max
+    saturates at 448) 4.15% W+A / 2.93% W-only, rounding="up" 3.75%/2.66%
+    (= plain fp8), vs NVFP8 3.66%/2.59% and int8 b128 1.29%."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    prep = prepare_weight_mxfp8(w)                       # OCP rounding
+    e_ocp = rel_err(scaled_linear_mxfp8(x, prep), ref)
+    e_ocp_w = rel_err(scaled_linear_mxfp8(x, prep, quantize_act=False), ref)
+    prep_up = prepare_weight_mxfp8(w, rounding="up")
+    e_up = rel_err(scaled_linear_mxfp8(x, prep_up), ref)
+    e_nv = rel_err(scaled_linear_nvfp8(x, prepare_weight_nvfp8(w)), ref)
+    print(f"mxfp8 linear rel err vs fp64: OCP W+A {e_ocp:.4f} W-only {e_ocp_w:.4f}, "
+          f"up W+A {e_up:.4f}, nvfp8 W+A {e_nv:.4f}; weight bytes {prep.nbytes} "
+          f"({prep.nbytes / w.numel():.5f}/weight)")
+    assert e_up < e_ocp and e_nv < e_ocp and e_ocp < 0.05 and e_ocp_w < 0.035
+    assert abs(prep.nbytes / w.numel() - 1.03125) < 0.001
+    codes, scale_codes = quantize_mxfp8(w)
+    assert scale_codes.dtype == torch.uint8 and scale_codes.max() <= 254  # 255 = e8m0 NaN
+    assert (codes & 0x7F).max() <= 126                                   # 127 = e4m3fn NaN
+    # e8m0 scale byte is exactly 2^(code-127); OCP rule from block amax
+    amax = w.double().reshape(N, K // 32, 32).abs().amax(dim=2)
+    mant, exp = torch.frexp(amax)
+    assert torch.equal(scale_codes.long(), (exp - 1 - 8 + 127).clamp(0, 254))
+    if ml_dtypes is not None:
+        # element codes are real e4m3fn encodings
+        real = codes.numpy().view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+        from tbf16.lowprec import _table
+        ours = _table("e4m3", "cpu")[codes.long() & 0x7F].numpy()
+        ours = np.where(codes.numpy() >> 7 > 0, -ours, ours)
+        assert np.array_equal(real, ours.astype(np.float32))
+    c0, s0 = quantize_mxfp8(torch.zeros(4, 37))
+    assert torch.equal(dequantize_mxfp8(c0, s0), torch.zeros(4, 37))
+    assert (s0 == 127).all()  # all-zero block: scale 2^0
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_mxfp8(model)
+    assert torch.isfinite(model(torch.randn(4, 256))).all()
+
+
+def test_int8_fp16scale():
+    """int8 data + fp16 scale per block (MXFP8-shaped variant). Measured
+    Gaussian 256x4096 @ 4096x1024 vs fp64: block 32 0.76% W+A / 0.53%
+    W-only at 1.0625 byte/weight (= NVFP8 bytes, 3.66%/2.59%), block 64
+    0.84%/0.59% at 1.03125 (= MXFP8 bytes, OCP 4.15%/2.93%), block 128
+    0.92%/0.65%; pow2-scale int8 block 32 is 1.18%/0.83%."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    errs = {}
+    for block in (32, 64, 128):
+        prep = prepare_weight_int8_fp16scale(w, block)
+        errs[block] = (rel_err(scaled_linear_int8_fp16scale(x, prep), ref),
+                       rel_err(scaled_linear_int8_fp16scale(x, prep, quantize_act=False), ref),
+                       prep.nbytes / w.numel())
+    e_pow2 = rel_err(scaled_linear_int8(x, prepare_weight_int8(w, 32)), ref)
+    print("int8+fp16scale linear rel err vs fp64: " +
+          ", ".join(f"b{b} W+A {e[0]:.4f} W-only {e[1]:.4f} {e[2]:.5f} B/w"
+                    for b, e in errs.items()) + f"; pow2 int8 b32 W+A {e_pow2:.4f}")
+    assert errs[32][0] < 0.01 and errs[32][1] < 0.007
+    assert errs[32][0] < e_pow2 * 0.75           # fp16 scale beats pow2 scale
+    assert abs(errs[32][2] - 1.0625) < 0.001 and abs(errs[64][2] - 1.03125) < 0.001
+    # exactness vs fp64 on the same quantized operands (int32 GEMM)
+    prep = prepare_weight_int8_fp16scale(w, 32)
+    y = scaled_linear_int8_fp16scale(x, prep)
+    xq = dequantize_int8_fp16scale_blocks(*quantize_int8_fp16scale_blocks(x, 32), 32)
+    eq = rel_err(y, xq.double() @ prep.dequantize().double().t())
+    assert eq < 1e-5, eq
+    codes, scales = quantize_int8_fp16scale_blocks(w, 32)
+    assert scales.dtype == torch.float16 and codes.abs().max() <= 127
+    c0, s0 = quantize_int8_fp16scale_blocks(torch.zeros(4, 37), 32)
+    assert torch.equal(dequantize_int8_fp16scale_blocks(c0, s0, 32), torch.zeros(4, 37))
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_int8_fp16scale(model)
+    assert torch.isfinite(model(torch.randn(4, 256))).all()
+    y1 = scaled_linear_int8_fp16scale(torch.randn(1, 256),
+                                       prepare_weight_int8_fp16scale(torch.randn(64, 256)))
+    assert y1.shape == (1, 64) and torch.isfinite(y1).all()
+
+
 if __name__ == "__main__":
     test_vs_real_cpu()
     test_roundtrip_error()
@@ -348,5 +435,7 @@ if __name__ == "__main__":
     test_nvfp4()
     test_nvfp8()
     test_fp8_to_nvfp8()
+    test_mxfp8()
+    test_int8_fp16scale()
     test_fp8_vs_int8_distributions()
     print("OK")
