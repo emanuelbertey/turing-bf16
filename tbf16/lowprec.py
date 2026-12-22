@@ -478,6 +478,147 @@ def convert_nvfp4(model, block=16, quantize_act=True):
     return _convert_lowprec(model, lambda lin: LinearNVFP4(lin, block, quantize_act))
 
 
+# --- NVFP8 simulation -------------------------------------------------------
+# NVFP8 as named by NVIDIA in ComfyUI is not new hardware: e4m3 elements in
+# blocks of 16 along K, one fp8 e4m3 scale per block, one fp32 global scale
+# per tensor (the NVFP4 layout at 8 bits):
+#   value = e4m3_code * e4m3_block_scale * global_scale
+#   global_scale = tensor_amax / (448 * 448), block scale ~= (block_amax / 448)
+#                  / global_scale, rounded to e4m3 (RNE, saturating).
+# Turing has no fp8 MMA, so this simulates the format exactly (storage:
+# 1 byte/element + 1 scale byte per 16 + 4 global bytes = 1.0625 byte/weight,
+# MORE than plain fp8 block-128 at 1.03125) and runs the GEMM in fp16.
+# Measured (CPU, Gaussian 256x4096 @ 4096x1024, linear rel err vs fp64):
+# NVFP8 3.66% weights+activations, 2.59% weights only, vs plain fp8 e4m3
+# block-128 3.75% / 2.66% and int8 block-128 1.29%. The fine block scales buy
+# ~2-3% relative error reduction for 3% more bytes; the 3 mantissa bits still
+# set the error, same reason smaller pow2 blocks did not help (module doc).
+
+def quantize_nvfp8(x, block=16):
+    """(R, K) float -> (e4m3 codes uint8 (R, K), e4m3 block-scale codes
+    uint8 (R, ceil(K/block)), global_scale float). Faithful NVFP8 layout:
+    block=16, per-block e4m3 scale, per-tensor fp32 global scale. Element
+    and scale codes are real e4m3fn encodings (sign<<7 | magnitude index;
+    NaN magnitude 127 never emitted)."""
+    assert x.dim() == 2
+    R, K = x.shape
+    nb = math.ceil(K / block)
+    pad = nb * block - K
+    xf = x.double()
+    if pad:
+        xf = F.pad(xf, (0, pad))
+    xb = xf.reshape(R, nb, block)
+    amax = xb.abs().amax(dim=2)                            # (R, nb)
+    tensor_amax = xf.abs().max()
+    if tensor_amax == 0:
+        return (torch.zeros((R, K), dtype=torch.uint8, device=x.device),
+                torch.zeros((R, nb), dtype=torch.uint8, device=x.device), 1.0)
+    # fp32 global scale, as stored; use the stored value for all math below
+    global_scale = float((tensor_amax.detach() / (448.0 * 448.0)).float())
+    desired = (amax / 448.0) / global_scale                # e4m3 scale values
+    scale_idx, scale_val = _nearest_mag(desired, "e4m3")
+    scale_codes = scale_idx.to(torch.uint8)
+    eff = scale_val * global_scale                         # (R, nb)
+    scaled = torch.where(eff[:, :, None] > 0,
+                         xb / torch.where(eff > 0, eff, torch.ones_like(eff))[:, :, None],
+                         torch.zeros_like(xb))
+    mag_idx, _ = _nearest_mag(scaled.abs(), "e4m3")
+    codes = (mag_idx | ((scaled < 0).long() << 7)).to(torch.uint8)
+    return codes.reshape(R, nb * block)[:, :K].contiguous(), scale_codes, global_scale
+
+
+def dequantize_nvfp8(codes, scale_codes, global_scale, block=16,
+                     dtype=torch.float32):
+    """Inverse of quantize_nvfp8: codes + scales -> (R, K) float."""
+    R, K = codes.shape
+    nb = scale_codes.shape[1]
+    pad = nb * block - K
+    c = codes.long()
+    if pad:
+        c = F.pad(c, (0, pad))
+    table = _table("e4m3", codes.device)
+    mag = table[c & 0x7F]
+    vals = torch.where(c >> 7 > 0, -mag, mag).reshape(R, nb, block)
+    eff = table[scale_codes.long()] * global_scale   # float or 0-d tensor
+    vals = vals * eff[:, :, None]
+    return vals.reshape(R, nb * block)[:, :K].to(dtype)
+
+
+class _PreparedNVFP8:
+    """NVFP8 weight: e4m3 codes + e4m3 block scales + fp32 global."""
+
+    def __init__(self, w, block=16):
+        self.block, self.shape = block, w.shape
+        self.codes, self.scale_codes, self.global_scale = \
+            quantize_nvfp8(w.contiguous(), block)
+
+    def dequantize(self, dtype=torch.float32):
+        return dequantize_nvfp8(self.codes, self.scale_codes, self.global_scale,
+                                self.block, dtype)
+
+    @property
+    def nbytes(self):
+        return self.codes.numel() + self.scale_codes.numel() + 4
+
+
+def prepare_weight_nvfp8(w, block=16):
+    """nn.Linear weight (N, K) -> NVFP8 storage (1.0625 byte/weight). Once."""
+    return _PreparedNVFP8(w, block)
+
+
+def scaled_linear_nvfp8(x, prep, bias=None, quantize_act=True):
+    """NVFP8 linear, W from prepare_weight_nvfp8. quantize_act=True (default)
+    also quantizes x per row to NVFP8; False keeps x in fp16. Measured
+    3.66% vs 2.59% linear rel err vs fp64 (Gaussian, CPU). Math is one fp16
+    GEMM on dequantized values (see _weight_only_linear)."""
+    if quantize_act:
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1]).contiguous()
+        codes, scale_codes, gs = quantize_nvfp8(x2, prep.block)
+        x = dequantize_nvfp8(codes, scale_codes, gs, prep.block,
+                             dtype=torch.float32).reshape(shape)
+    return _weight_only_linear(x, prep, bias)
+
+
+class LinearNVFP8(nn.Module):
+    """nn.Linear with NVFP8 weight storage, fp16 tensor-core math."""
+
+    def __init__(self, lin, block=16, quantize_act=True):
+        super().__init__()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+        prep = prepare_weight_nvfp8(lin.weight.data, block)
+        self.block, self.quantize_act = block, quantize_act
+        self.register_buffer("codes", prep.codes)
+        self.register_buffer("scale_codes", prep.scale_codes)
+        self.register_buffer("global_scale",
+                             torch.tensor([prep.global_scale], dtype=torch.float32))
+        self.bias = lin.bias
+
+    def _prep(self):
+        p = _PreparedNVFP8.__new__(_PreparedNVFP8)
+        p.block = self.block
+        p.shape = (self.out_features, self.in_features)
+        p.codes, p.scale_codes = self.codes, self.scale_codes
+        p.global_scale = self.global_scale[0]   # 0-d tensor: no host sync
+        return p
+
+    @property
+    def weight(self):
+        return self._prep().dequantize(torch.bfloat16)
+
+    def forward(self, x):
+        return scaled_linear_nvfp8(x, self._prep(), self.bias, self.quantize_act)
+
+    def extra_repr(self):
+        return f"in_features={self.in_features}, out_features={self.out_features}, block={self.block}"
+
+
+def convert_nvfp8(model, block=16, quantize_act=True):
+    """Replace every nn.Linear with LinearNVFP8, in place. Simulated NVFP8:
+    1.0625 byte/weight, fp16 math on Turing (no fp8 MMA on sm_75)."""
+    return _convert_lowprec(model, lambda lin: LinearNVFP8(lin, block, quantize_act))
+
+
 # --- fp8-class precision on int8 tensor cores -------------------------------
 # Turing has no fp8 MMA, but it has int8 MMA at twice the fp16 rate (T4:
 # 130 TOPS int8 vs 65 TFLOPS fp16). So instead of storing fp8 and dequantizing

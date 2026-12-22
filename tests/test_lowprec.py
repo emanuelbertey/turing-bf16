@@ -10,12 +10,12 @@ tensor cores (sm_75 has no fp8/fp4 MMA, see tbf16/lowprec.py).
 import torch
 import torch.nn as nn
 
-from tbf16.lowprec import (convert_fp4, convert_fp8, convert_int8, convert_nvfp4,
-                           dequantize_blocks, dequantize_int8_blocks, dequantize_nvfp4,
+from tbf16.lowprec import (convert_fp4, convert_fp8, convert_int8, convert_nvfp4, convert_nvfp8,
+                           dequantize_blocks, dequantize_int8_blocks, dequantize_nvfp4, dequantize_nvfp8,
                            pack_fp4, prepare_weight_fp4, prepare_weight_fp8,
-                           prepare_weight_int8, prepare_weight_nvfp4, quantize_blocks,
-                           quantize_int8_blocks, quantize_nvfp4, scaled_linear_fp4,
-                           scaled_linear_fp8, scaled_linear_int8, scaled_linear_nvfp4,
+                           prepare_weight_int8, prepare_weight_nvfp4, prepare_weight_nvfp8, quantize_blocks,
+                           quantize_int8_blocks, quantize_nvfp4, quantize_nvfp8, scaled_linear_fp4,
+                           scaled_linear_fp8, scaled_linear_int8, scaled_linear_nvfp4, scaled_linear_nvfp8,
                            unpack_fp4)
 
 try:
@@ -225,6 +225,40 @@ def test_nvfp4():
     assert torch.isfinite(model(torch.randn(4, 256))).all()
 
 
+def test_nvfp8():
+    """NVFP8: e4m3 block 16, e4m3 block scales, fp32 global. Measured
+    Gaussian 256x4096 @ 4096x1024 vs fp64: 3.66% W+A, 2.59% W-only, vs
+    plain fp8 block-128 3.75%/2.66% at fewer bytes (1.0625 vs 1.03125)."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    prep = prepare_weight_nvfp8(w)
+    e_both = rel_err(scaled_linear_nvfp8(x, prep), ref)
+    e_w = rel_err(scaled_linear_nvfp8(x, prep, quantize_act=False), ref)
+    p8 = prepare_weight_fp8(w, "e4m3", 128)
+    e_fp8 = rel_err(scaled_linear_fp8(x, p8), ref)
+    print(f"nvfp8 linear rel err vs fp64: W+A {e_both:.4f}, W-only {e_w:.4f}, "
+          f"plain fp8 b128 {e_fp8:.4f}; weight bytes {prep.nbytes} "
+          f"({prep.nbytes / w.numel():.4f}/weight) vs fp8 {p8.nbytes}")
+    assert e_both < e_fp8 and e_both < 0.04 and e_w < 0.03, (e_both, e_w, e_fp8)
+    assert abs(prep.nbytes / w.numel() - 1.0625) < 0.001
+    codes, scale_codes, gs = quantize_nvfp8(w)
+    assert gs == float((w.abs().max().double() / (448 * 448)).float())
+    assert scale_codes.max() <= 126 and (codes & 0x7F).max() <= 126
+    if ml_dtypes is not None:
+        from tbf16.lowprec import _table
+        real = scale_codes.numpy().view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+        ours = _table("e4m3", "cpu")[scale_codes.long()].numpy()
+        assert np.array_equal(real, ours.astype(np.float32))
+    c0, s0, g0 = quantize_nvfp8(torch.zeros(4, 37))
+    assert torch.equal(dequantize_nvfp8(c0, s0, g0), torch.zeros(4, 37))
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    convert_nvfp8(model)
+    assert torch.isfinite(model(torch.randn(4, 256))).all()
+
+
 def test_fp8_vs_int8_distributions():
     """fp8 e4m3 vs int8, same block/bytes, format level (fp64 on dequantized
     operands). int8 wins on Gaussian-like data (127 linear levels vs 3
@@ -273,5 +307,6 @@ if __name__ == "__main__":
     test_int8_vs_real_fp8_cpu()
     test_e4m3_block_and_act()
     test_nvfp4()
+    test_nvfp8()
     test_fp8_vs_int8_distributions()
     print("OK")
