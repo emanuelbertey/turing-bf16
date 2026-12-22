@@ -645,7 +645,7 @@ def convert_nvfp8(model, block=16, quantize_act=True):
 # only format compatibility with Blackwell checkpoints, not error or bytes
 # on Turing, and its GEMM here is fp16, never faster than native fp16.
 
-def quantize_mxfp8(x, block=32, rounding="ocp"):
+def quantize_mxfp8(x, block=32, rounding="ocp", fmt="e4m3"):
     """(R, K) float -> (e4m3 codes uint8 (R, K), e8m0 scale codes uint8
     (R, ceil(K/block))). Faithful MXFP8 layout: block=32, per-block e8m0
     power-of-two scale, no global scale. Element codes are real e4m3fn
@@ -654,7 +654,7 @@ def quantize_mxfp8(x, block=32, rounding="ocp"):
     emitted, all-zero block gets code 127 = 2^0). rounding="ocp" is the
     OCP shared-exponent rule (block max may saturate at 448);
     rounding="up" rounds the scale exponent up so nothing clips."""
-    assert x.dim() == 2 and rounding in ("ocp", "up")
+    assert x.dim() == 2 and rounding in ("ocp", "up") and fmt in ("e4m3", "e5m2")
     R, K = x.shape
     nb = math.ceil(K / block)
     pad = nb * block - K
@@ -666,19 +666,20 @@ def quantize_mxfp8(x, block=32, rounding="ocp"):
     # amax = mant * 2^exp, mant in [0.5, 1), so floor(log2(amax)) = exp - 1;
     # exponent from frexp bits, never log2 (see AGENTS.md).
     mant, exp = torch.frexp(amax)
+    emax = 8 if fmt == "e4m3" else 15                      # max normal exponent
+    maxv = _FORMATS[fmt][2]
     if rounding == "ocp":
-        s = exp - 1 - 8                                    # amax / 2^s in [256, 512)
-    else:                                                  # "up": amax / 2^s in (224, 448]
-        s = exp - 9                                        # 448 = 0.875 * 2^9
-        s = torch.where(mant > 0.875, s + 1, s)
+        s = exp - 1 - emax                                 # amax / 2^s in [2^emax, 2^(emax+1))
+    else:                                                  # "up": never clips at maxv
+        s = _block_scale_exp(amax, fmt)
     s = torch.where(amax > 0, s.clamp(-127, 127), torch.zeros_like(s))
-    scaled = (xb / torch.ldexp(torch.ones_like(amax), s)[:, :, None]).clamp(-448.0, 448.0)
-    mag_idx, _ = _nearest_mag(scaled.abs(), "e4m3")
+    scaled = (xb / torch.ldexp(torch.ones_like(amax), s)[:, :, None]).clamp(-maxv, maxv)
+    mag_idx, _ = _nearest_mag(scaled.abs(), fmt)
     codes = (mag_idx | ((scaled < 0).long() << 7)).to(torch.uint8)
     return codes.reshape(R, nb * block)[:, :K].contiguous(), (s + 127).to(torch.uint8)
 
 
-def dequantize_mxfp8(codes, scale_codes, block=32, dtype=torch.float32):
+def dequantize_mxfp8(codes, scale_codes, block=32, dtype=torch.float32, fmt="e4m3"):
     """Inverse of quantize_mxfp8: e4m3 codes + e8m0 scale codes -> (R, K) float."""
     R, K = codes.shape
     nb = scale_codes.shape[1]
@@ -686,7 +687,7 @@ def dequantize_mxfp8(codes, scale_codes, block=32, dtype=torch.float32):
     c = codes.long()
     if pad:
         c = F.pad(c, (0, pad))
-    table = _table("e4m3", codes.device)
+    table = _table(fmt, codes.device)
     mag = table[c & 0x7F]
     vals = torch.where(c >> 7 > 0, -mag, mag).reshape(R, nb, block)
     s = scale_codes.long() - 127                           # e8m0 exponent
@@ -697,21 +698,21 @@ def dequantize_mxfp8(codes, scale_codes, block=32, dtype=torch.float32):
 class _PreparedMXFP8:
     """MXFP8 weight: e4m3 codes + e8m0 block scale codes, no global scale."""
 
-    def __init__(self, w, block=32, rounding="ocp"):
-        self.block, self.rounding, self.shape = block, rounding, w.shape
-        self.codes, self.scale_codes = quantize_mxfp8(w.contiguous(), block, rounding)
+    def __init__(self, w, block=32, rounding="ocp", fmt="e4m3"):
+        self.block, self.rounding, self.fmt, self.shape = block, rounding, fmt, w.shape
+        self.codes, self.scale_codes = quantize_mxfp8(w.contiguous(), block, rounding, fmt)
 
     def dequantize(self, dtype=torch.float32):
-        return dequantize_mxfp8(self.codes, self.scale_codes, self.block, dtype)
+        return dequantize_mxfp8(self.codes, self.scale_codes, self.block, dtype, self.fmt)
 
     @property
     def nbytes(self):
         return self.codes.numel() + self.scale_codes.numel()
 
 
-def prepare_weight_mxfp8(w, block=32, rounding="ocp"):
+def prepare_weight_mxfp8(w, block=32, rounding="ocp", fmt="e4m3"):
     """nn.Linear weight (N, K) -> MXFP8 storage (1.03125 byte/weight). Once."""
-    return _PreparedMXFP8(w, block, rounding)
+    return _PreparedMXFP8(w, block, rounding, fmt)
 
 
 def scaled_linear_mxfp8(x, prep, bias=None, quantize_act=True):
@@ -721,27 +722,27 @@ def scaled_linear_mxfp8(x, prep, bias=None, quantize_act=True):
     if quantize_act:
         shape = x.shape
         x2 = x.reshape(-1, shape[-1]).contiguous()
-        codes, scale_codes = quantize_mxfp8(x2, prep.block, prep.rounding)
+        codes, scale_codes = quantize_mxfp8(x2, prep.block, prep.rounding, prep.fmt)
         x = dequantize_mxfp8(codes, scale_codes, prep.block,
-                             dtype=torch.float32).reshape(shape)
+                             dtype=torch.float32, fmt=prep.fmt).reshape(shape)
     return _weight_only_linear(x, prep, bias)
 
 
 class LinearMXFP8(nn.Module):
     """nn.Linear with MXFP8 weight storage, fp16 tensor-core math."""
 
-    def __init__(self, lin, block=32, quantize_act=True, rounding="ocp"):
+    def __init__(self, lin, block=32, quantize_act=True, rounding="ocp", fmt="e4m3"):
         super().__init__()
         self.in_features, self.out_features = lin.in_features, lin.out_features
-        prep = prepare_weight_mxfp8(lin.weight.data, block, rounding)
-        self.block, self.quantize_act, self.rounding = block, quantize_act, rounding
+        prep = prepare_weight_mxfp8(lin.weight.data, block, rounding, fmt)
+        self.block, self.quantize_act, self.rounding, self.fmt = block, quantize_act, rounding, fmt
         self.register_buffer("codes", prep.codes)
         self.register_buffer("scale_codes", prep.scale_codes)
         self.bias = lin.bias
 
     def _prep(self):
         p = _PreparedMXFP8.__new__(_PreparedMXFP8)
-        p.block, p.rounding = self.block, self.rounding
+        p.block, p.rounding, p.fmt = self.block, self.rounding, self.fmt
         p.shape = (self.out_features, self.in_features)
         p.codes, p.scale_codes = self.codes, self.scale_codes
         return p
@@ -758,10 +759,12 @@ class LinearMXFP8(nn.Module):
                 f"block={self.block}, rounding={self.rounding}")
 
 
-def convert_mxfp8(model, block=32, quantize_act=True, rounding="ocp"):
+def convert_mxfp8(model, block=32, quantize_act=True, rounding="ocp", fmt="e4m3"):
     """Replace every nn.Linear with LinearMXFP8, in place. Simulated MXFP8:
-    1.03125 byte/weight, fp16 math on Turing (no MXFP8 MMA on sm_75)."""
-    return _convert_lowprec(model, lambda lin: LinearMXFP8(lin, block, quantize_act, rounding))
+    1.03125 byte/weight, fp16 math on Turing (no MXFP8 MMA on sm_75).
+    fmt="e5m2" is the backward/gradient element format (2 mantissa bits,
+    wider range), fmt="e4m3" the forward one."""
+    return _convert_lowprec(model, lambda lin: LinearMXFP8(lin, block, quantize_act, rounding, fmt))
 
 
 def fp8_to_nvfp8(prep, block=16):
@@ -1145,3 +1148,99 @@ def convert_int8_fp16scale(model, block=32, quantize_act=True):
     0.76% linear rel err vs fp64 (CPU), int8 tensor-core GEMM on Turing."""
     return _convert_lowprec(model, lambda lin: LinearInt8FP16Scale(lin, block, quantize_act))
 
+
+
+# --- training simulation: MXFP8 e4m3 fwd / e5m2 bwd, int8+fp16scale -------
+# Algorithm-compatibility simulation only (CPU here, no speed claim): the
+# standard fp8 training recipe -- forward weights+activations in e4m3
+# (3 mantissa bits), backward gradients in e5m2 (2 mantissa bits, wider
+# range, gradients span more binades) -- against Emanuel's T4-shaped
+# variant, int8 data + fp16 scale per block in both directions, which on
+# Turing would run on the int8 tensor cores (A @ B^T layout) instead of
+# dequantizing to fp16. Measured (CPU, Gaussian M=256 K=4096 N=1024,
+# rel err vs fp64): MXFP8 e4m3 fwd / e5m2 bwd fwd 3.75% grad_x 7.46%
+# grad_W 7.46%; e4m3/e4m3 grads 3.75% (with per-block e8m0 scales the
+# e5m2 range buys nothing and its 2 mantissa bits double gradient error;
+# e5m2 pays only without block scaling); int8+fp16scale b32 fwd 0.76%
+# grad_x 0.76% grad_W 0.76%, b128 0.92% all three. 30 SGD steps on a
+# synthetic regression decrease the loss under every variant.
+# Master weights stay fp32 (the Parameter), each
+# GEMM operand is quantized-then-dequantized (straight-through), blocks
+# run along the contraction dimension of each GEMM: fprop x (M,K) and
+# W (N,K) along K; dgrad grad (M,N) along N and W along N (transposed);
+# wgrad grad^T (N,M) and x^T (K,M) along M. MXFP8 uses rounding="up"
+# (NVIDIA training recipe, never clips the block max).
+
+def _qd_rows(x, kind, block):
+    """Quantize-dequantize a 2D tensor per row-block; kind in
+    {"mxfp8_e4m3", "mxfp8_e5m2", "int8_fp16scale", "none"}."""
+    if kind == "none":
+        return x.float()
+    if kind == "int8_fp16scale":
+        return dequantize_int8_fp16scale_blocks(
+            *quantize_int8_fp16scale_blocks(x.float(), block), block)
+    fmt = kind.removeprefix("mxfp8_")
+    assert fmt in ("e4m3", "e5m2"), kind
+    return dequantize_mxfp8(*quantize_mxfp8(x.float(), block, "up", fmt),
+                            block, fmt=fmt)
+
+
+class _SimTrainLinearFn(torch.autograd.Function):
+    """y = x @ W^T + b with simulated low-precision fprop/dgrad/wgrad."""
+
+    @staticmethod
+    def forward(ctx, x, w, bias, fwd_kind, bwd_kind, block):
+        ctx.save_for_backward(x, w)
+        ctx.fwd_kind, ctx.bwd_kind, ctx.block = fwd_kind, bwd_kind, block
+        ctx.has_bias = bias is not None
+        y = _qd_rows(x, fwd_kind, block) @ _qd_rows(w, fwd_kind, block).t()
+        if bias is not None:
+            y = y + bias.float()
+        return y.to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w = ctx.saved_tensors
+        kind, block = ctx.bwd_kind, ctx.block
+        g = _qd_rows(grad, kind, block)                    # (M, N) along N
+        w_b = _qd_rows(w.t().contiguous(), kind, block).t()  # W along N
+        x_b = _qd_rows(x.t().contiguous(), kind, block).t()  # x along M
+        grad_x = g @ w_b
+        grad_w = g.t() @ x_b
+        grad_bias = grad.float().sum(0) if ctx.has_bias else None
+        return grad_x.to(x.dtype), grad_w.to(w.dtype), grad_bias, None, None, None
+
+
+class LinearSimTrain(nn.Module):
+    """nn.Linear-shaped training simulation: fp32 master weight, simulated
+    fwd/bwd quantization kinds (see _qd_rows). Not a speed path."""
+
+    def __init__(self, lin, fwd_kind, bwd_kind, block=32):
+        super().__init__()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+        self.fwd_kind, self.bwd_kind, self.block = fwd_kind, bwd_kind, block
+        self.weight = nn.Parameter(lin.weight.data.float().clone())
+        self.bias = (nn.Parameter(lin.bias.data.float().clone())
+                     if lin.bias is not None else None)
+
+    def forward(self, x):
+        return _SimTrainLinearFn.apply(x, self.weight, self.bias,
+                                       self.fwd_kind, self.bwd_kind, self.block)
+
+    def extra_repr(self):
+        return (f"in_features={self.in_features}, out_features={self.out_features}, "
+                f"fwd={self.fwd_kind}, bwd={self.bwd_kind}, block={self.block}")
+
+
+def convert_train_mxfp8(model, block=32):
+    """Training simulation, MXFP8 recipe: e4m3 forward (weights and
+    activations), e5m2 backward (gradients), block 32, e8m0 scales."""
+    return _convert_lowprec(
+        model, lambda lin: LinearSimTrain(lin, "mxfp8_e4m3", "mxfp8_e5m2", block))
+
+
+def convert_train_int8_fp16scale(model, block=32):
+    """Training simulation, T4-shaped: int8 data + fp16 scale per block in
+    forward and backward (the int8 tensor-core layout on Turing)."""
+    return _convert_lowprec(
+        model, lambda lin: LinearSimTrain(lin, "int8_fp16scale", "int8_fp16scale", block))

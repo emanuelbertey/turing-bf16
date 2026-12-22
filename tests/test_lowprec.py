@@ -19,7 +19,8 @@ from tbf16.lowprec import (convert_fp4, convert_fp8, convert_fp8_to_nvfp8, conve
                            unpack_fp4, convert_mxfp8, dequantize_mxfp8, prepare_weight_mxfp8,
                            quantize_mxfp8, scaled_linear_mxfp8, convert_int8_fp16scale,
                            dequantize_int8_fp16scale_blocks, prepare_weight_int8_fp16scale,
-                           quantize_int8_fp16scale_blocks, scaled_linear_int8_fp16scale)
+                           quantize_int8_fp16scale_blocks, scaled_linear_int8_fp16scale,
+                           LinearSimTrain, convert_train_int8_fp16scale, convert_train_mxfp8)
 
 try:
     import ml_dtypes
@@ -425,6 +426,60 @@ def test_int8_fp16scale():
     assert y1.shape == (1, 64) and torch.isfinite(y1).all()
 
 
+def test_train_sim():
+    """Training simulation: MXFP8 e4m3 fwd / e5m2 bwd vs int8+fp16scale.
+    Measured CPU Gaussian M=256 K=4096 N=1024 vs fp64: MXFP8 recipe fwd
+    3.75% grad_x/grad_W 7.46% (e5m2 2 mantissa bits; with block scales
+    e4m3 grads would be 3.75%), int8+fp16scale b32 0.76% all three."""
+    torch.manual_seed(0)
+    M, K, N = 256, 4096, 1024
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    g = torch.randn(M, N) * N ** -0.5
+    refs = (x.double() @ w.double().t(), g.double() @ w.double(),
+            g.double().t() @ x.double())
+    errs = {}
+    for name, fwd, bwd in [("mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"),
+                           ("int8", "int8_fp16scale", "int8_fp16scale")]:
+        lin = nn.Linear(K, N, bias=False)
+        lin.weight.data = w.clone()
+        m = LinearSimTrain(lin, fwd, bwd, 32)
+        xx = x.clone().requires_grad_(True)
+        y = m(xx)
+        y.backward(g)
+        errs[name] = tuple(rel_err(a, r) for a, r in
+                           zip((y, xx.grad, m.weight.grad), refs))
+    print("train sim rel err vs fp64: " + ", ".join(
+        f"{n} fwd {e[0]:.4f} grad_x {e[1]:.4f} grad_W {e[2]:.4f}"
+        for n, e in errs.items()))
+    assert errs["mxfp8"][0] < 0.05 and errs["mxfp8"][1] < 0.09
+    assert errs["int8"][0] < 0.01 and errs["int8"][1] < 0.01 and errs["int8"][2] < 0.01
+    assert errs["int8"][1] < errs["mxfp8"][1] / 5
+    # e5m2 element codes are real encodings
+    if ml_dtypes is not None:
+        codes, _ = quantize_mxfp8(w, fmt="e5m2")
+        real = codes.numpy().view(ml_dtypes.float8_e5m2).astype(np.float32)
+        from tbf16.lowprec import _table
+        ours = _table("e5m2", "cpu")[codes.long() & 0x7F].numpy()
+        ours = np.where(codes.numpy() >> 7 > 0, -ours, ours)
+        assert np.array_equal(real, ours.astype(np.float32))
+        assert (codes & 0x7F).max() <= 123        # 124+ = inf/NaN encodings
+    # SGD compatibility: loss falls under both recipes
+    for convert in (convert_train_mxfp8, convert_train_int8_fp16scale):
+        torch.manual_seed(1)
+        model = nn.Sequential(nn.Linear(64, 32))
+        convert(model)
+        X, T = torch.randn(128, 64), torch.randn(128, 32)
+        opt = torch.optim.SGD(model.parameters(), lr=0.05)
+        first = float(((model(X) - T) ** 2).mean())
+        for _ in range(30):
+            opt.zero_grad()
+            loss = ((model(X) - T) ** 2).mean()
+            loss.backward()
+            opt.step()
+        assert float(loss) < first
+
+
 if __name__ == "__main__":
     test_vs_real_cpu()
     test_roundtrip_error()
@@ -437,5 +492,6 @@ if __name__ == "__main__":
     test_fp8_to_nvfp8()
     test_mxfp8()
     test_int8_fp16scale()
+    test_train_sim()
     test_fp8_vs_int8_distributions()
     print("OK")

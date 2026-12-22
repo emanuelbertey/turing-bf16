@@ -13,7 +13,8 @@ from .lowprec import (LinearFP4, LinearFP8, LinearFP8Int8, LinearInt8, LinearMXF
                       convert_mxfp8, dequantize_mxfp8, prepare_weight_mxfp8, quantize_mxfp8,
                       LinearInt8FP16Scale, convert_int8_fp16scale, dequantize_int8_fp16scale_blocks,
                       prepare_weight_int8_fp16scale, quantize_int8_fp16scale_blocks,
-                      scaled_linear_int8_fp16scale)
+                      scaled_linear_int8_fp16scale, LinearSimTrain, convert_train_mxfp8,
+                      convert_train_int8_fp16scale)
 from .ops import prepare_weight, quantize_rows, scaled_linear
 from .patch import TuringBF16Mode, patch
 
@@ -35,4 +36,5 @@ __all__ = ["quantize_rows", "scaled_linear", "prepare_weight", "sdpa", "patch", 
            "quantize_mxfp8", "dequantize_mxfp8",
            "convert_int8_fp16scale", "LinearInt8FP16Scale", "prepare_weight_int8_fp16scale",
            "scaled_linear_int8_fp16scale", "quantize_int8_fp16scale_blocks",
-           "dequantize_int8_fp16scale_blocks"]
+           "dequantize_int8_fp16scale_blocks",
+           "LinearSimTrain", "convert_train_mxfp8", "convert_train_int8_fp16scale"]
