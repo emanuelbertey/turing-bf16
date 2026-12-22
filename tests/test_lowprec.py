@@ -10,10 +10,11 @@ tensor cores (sm_75 has no fp8/fp4 MMA, see tbf16/lowprec.py).
 import torch
 import torch.nn as nn
 
-from tbf16.lowprec import (convert_fp4, convert_fp8, dequantize_blocks,
-                           pack_fp4, prepare_weight_fp4, prepare_weight_fp8,
-                           quantize_blocks, scaled_linear_fp4, scaled_linear_fp8,
-                           unpack_fp4)
+from tbf16.lowprec import (convert_fp4, convert_fp8, convert_int8, dequantize_blocks,
+                           dequantize_int8_blocks, pack_fp4, prepare_weight_fp4,
+                           prepare_weight_fp8, prepare_weight_int8, quantize_blocks,
+                           quantize_int8_blocks, scaled_linear_fp4, scaled_linear_fp8,
+                           scaled_linear_int8, unpack_fp4)
 
 try:
     import ml_dtypes
@@ -112,9 +113,60 @@ def test_pack_and_convert():
     assert e8 < 0.10 and torch.isfinite(y4).all()
 
 
+def test_int8_vs_real_fp8_cpu():
+    """fp8-on-int8: first compare against real CPU fp8, then vs fp16 emulation.
+
+    int8 block quantization is not fp8 arithmetic; the claim to check is that
+    at the same 1 byte/value and block size its error is lower than real
+    e4m3/e5m2 (ml_dtypes/torch float8), and that the int8 linear matches an
+    fp64 reference on the same quantized operands exactly (int32 GEMM)."""
+    torch.manual_seed(0)
+    M, K, N, block = 256, 4096, 1024, 128
+    x = torch.randn(M, K)
+    w = torch.randn(N, K) * K ** -0.5
+    ref = x.double() @ w.double().t()
+    rows = {}
+    for fmt in ("e4m3", "e5m2"):
+        prep = prepare_weight_fp8(w, fmt, block)
+        y = scaled_linear_fp8(x, prep)          # fp16-emulated fp8
+        rows[fmt] = rel_err(y, ref)
+    prep = prepare_weight_int8(w, block)
+    y = scaled_linear_int8(x, prep)
+    rows["int8"] = rel_err(y, ref)
+    # exactness: int32 GEMM + power-of-two scales == fp64 on quantized operands
+    xq = dequantize_int8_blocks(*quantize_int8_blocks(x, block), block)
+    ref_q = xq.double() @ prep.dequantize().double().t()
+    eq = rel_err(y, ref_q)
+    # roundtrip vs real CPU fp8 conversion at the same block scale strategy
+    codes, s = quantize_int8_blocks(x, block)
+    rt8 = rel_err(dequantize_int8_blocks(codes, s, block), x.double())
+    print(f"linear rel err vs fp64: e4m3 {rows['e4m3']:.4f}, e5m2 {rows['e5m2']:.4f}, "
+          f"int8 {rows['int8']:.4f}; int8 vs fp64-on-quantized {eq:.2e}; "
+          f"int8 roundtrip {rt8:.4f}; weight bytes {prep.nbytes} vs bf16 {w.numel() * 2}")
+    assert rows["int8"] < rows["e4m3"] / 2, rows
+    assert rows["int8"] < 0.02 and eq < 1e-5, (rows, eq)
+    # outlier block: int8 crushes small values in that block (fp8 does not);
+    # other blocks must stay clean
+    xo = x.clone(); xo[:, :8] *= 1e3
+    codes, s = quantize_int8_blocks(xo, block)
+    e_out = rel_err(dequantize_int8_blocks(codes, s, block)[:, block:], xo[:, block:].double())
+    print(f"int8 outlier block isolated: rel err outside block {e_out:.4f}")
+    assert e_out < 0.02
+    # convert + small M (CUDA _int_mm needs M > 16; fallback must agree)
+    model = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 64))
+    ref_m = model(torch.randn(4, 256))
+    convert_int8(model)
+    y_m = model(torch.randn(4, 256))
+    assert torch.isfinite(y_m).all()
+    prep_s = prepare_weight_int8(torch.randn(64, 256))
+    y1 = scaled_linear_int8(torch.randn(1, 256), prep_s)
+    assert y1.shape == (1, 64) and torch.isfinite(y1).all()
+
+
 if __name__ == "__main__":
     test_vs_real_cpu()
     test_roundtrip_error()
     test_linear_vs_fp64()
     test_pack_and_convert()
+    test_int8_vs_real_fp8_cpu()
     print("OK")

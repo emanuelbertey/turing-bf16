@@ -276,3 +276,157 @@ def convert_fp8(model, fmt="e4m3", block=128):
 def convert_fp4(model, block=128):
     """Replace every nn.Linear with LinearFP4 (packed e2m1), in place."""
     return _convert_lowprec(model, lambda lin: LinearFP4(lin, block))
+
+
+# --- fp8-class precision on int8 tensor cores -------------------------------
+# Turing has no fp8 MMA, but it has int8 MMA at twice the fp16 rate (T4:
+# 130 TOPS int8 vs 65 TFLOPS fp16). So instead of storing fp8 and dequantizing
+# to fp16 (above), store int8 directly: same 1 byte/weight, one exact
+# power-of-two scale per row-block, GEMM on the int8 tensor cores via
+# torch._int_mm (int32 accumulation), scales undone in fp32 per block.
+# This is NOT fp8 arithmetic and does not reproduce fp8 rounding: measured on
+# CPU against real fp8 (ml_dtypes/torch float8, tests/test_lowprec.py), int8
+# block quantization has ~3x LESS error than e4m3 and ~6x less than e5m2 at
+# the same block size (linear rel err vs fp64 ~1.3e-2 vs 3.7e-2 / 7.5e-2,
+# Gaussian, block=128), because 127 linear levels beat 3 mantissa bits inside
+# a block. The tradeoff vs fp8: no wide dynamic range inside a block, so a
+# block with one huge outlier crushes its small values (fp8 keeps relative
+# precision). Per-block scales bound that to one block.
+# Speed limit, honest: per-block GEMMs (K/block launches) plus activation
+# quantization overhead; whether it beats fp16/tbf16 on a T4 is measured by
+# bench/lowprec.py, not assumed. torch._int_mm on CUDA needs M > 16 and
+# K, N multiples of 8; smaller shapes fall back to int32 matmul (same math).
+
+def quantize_int8_blocks(x, block=128):
+    """(R, K) float -> (codes int8 (R, K) in [-127, 127], scale_exp int32).
+
+    Per row-block power-of-two scale with amax / 2^s in [64, 128), built from
+    frexp exponent bits. Round-to-nearest-even (torch.round)."""
+    assert x.dim() == 2
+    R, K = x.shape
+    nb = math.ceil(K / block)
+    pad = nb * block - K
+    xf = x.float()
+    if pad:
+        xf = F.pad(xf, (0, pad))
+    xb = xf.reshape(R, nb, block)
+    amax = xb.abs().amax(dim=2)
+    mant, exp = torch.frexp(amax)          # amax = mant * 2^exp, mant in [0.5, 1)
+    s = exp - 7                            # amax / 2^s in [64, 128)
+    s = torch.where(mant > 127.0 / 128.0, s + 1, s)   # keep codes <= 127
+    s = torch.where(amax > 0, s, torch.zeros_like(s))
+    q = torch.round(xb / torch.ldexp(torch.ones_like(amax), s)[:, :, None])
+    codes = q.clamp(-127, 127).reshape(R, nb * block)[:, :K].to(torch.int8)
+    return codes.contiguous(), s.to(torch.int32)
+
+
+def dequantize_int8_blocks(codes, scale_exp, block=128, dtype=torch.float32):
+    """Inverse of quantize_int8_blocks."""
+    R, K = codes.shape
+    nb = scale_exp.shape[1]
+    pad = nb * block - K
+    c = codes.float()
+    if pad:
+        c = F.pad(c, (0, pad))
+    vals = c.reshape(R, nb, block)
+    vals = vals * torch.ldexp(torch.ones_like(vals[:, :, 0]), scale_exp.long())[:, :, None]
+    return vals.reshape(R, nb * block)[:, :K].to(dtype)
+
+
+class _PreparedInt8:
+    """int8 weight: codes (N, K) int8 + per-block scale exponents."""
+
+    def __init__(self, w, block):
+        self.block, self.shape = block, w.shape
+        self.codes, self.scale_exp = quantize_int8_blocks(w.contiguous(), block)
+
+    def dequantize(self, dtype=torch.float32):
+        return dequantize_int8_blocks(self.codes, self.scale_exp, self.block, dtype)
+
+    @property
+    def nbytes(self):
+        return self.codes.numel() + self.scale_exp.numel() * 4
+
+
+def prepare_weight_int8(w, block=128):
+    """nn.Linear weight (N, K) -> int8 codes (1 byte/weight) + block scales. Once."""
+    return _PreparedInt8(w, block)
+
+
+# fp8-on-int8 aliases: the point of the path above (fp8-class storage and
+# better-than-fp8 error, int8 tensor-core math).
+prepare_weight_fp8_int8 = prepare_weight_int8
+
+
+@torch.autocast("cuda", enabled=False)
+def scaled_linear_int8(x, prep, bias=None):
+    """y = x @ W^T + b: x quantized to int8 per row-block on the fly, W from
+    prepare_weight_int8, per-block int8 GEMM (torch._int_mm on CUDA when the
+    shape allows), fp32 accumulation with power-of-two scales undone."""
+    block = prep.block
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1]).contiguous()
+    M, K = x2.shape
+    N = prep.shape[0]
+    x_codes, x_s = quantize_int8_blocks(x2, block)
+    out = torch.zeros((M, N), device=x.device, dtype=torch.float32)
+    for b in range(x_s.shape[1]):
+        k0, k1 = b * block, min(K, (b + 1) * block)
+        xb = x_codes[:, k0:k1].contiguous()
+        wb = prep.codes[:, k0:k1]                       # (N, kb)
+        if x.is_cuda and M > 16 and (k1 - k0) % 8 == 0 and N % 8 == 0:
+            c = torch._int_mm(xb, wb.t())               # int8 tensor cores, int32 out
+        else:
+            c = xb.int() @ wb.int().t()                 # CPU / small-M: same math
+        row = torch.exp2(x_s[:, b].float())             # exact: integer exponent
+        col = torch.exp2(prep.scale_exp[:, b].float())
+        out += c.float() * row[:, None] * col[None, :]
+    if bias is not None:
+        out += bias.float()
+    return out.reshape(*shape[:-1], N).to(x.dtype)
+
+
+scaled_linear_fp8_int8 = scaled_linear_int8
+
+
+class LinearInt8(nn.Module):
+    """nn.Linear with int8 weight storage, int8 tensor-core math (see above)."""
+
+    def __init__(self, lin, block=128):
+        super().__init__()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+        prep = prepare_weight_int8(lin.weight.data, block)
+        self.block = block
+        self.register_buffer("codes", prep.codes)
+        self.register_buffer("scale_exp", prep.scale_exp)
+        self.bias = lin.bias
+
+    def _prep(self):
+        p = _PreparedInt8.__new__(_PreparedInt8)
+        p.block = self.block
+        p.shape = (self.out_features, self.in_features)
+        p.codes, p.scale_exp = self.codes, self.scale_exp
+        return p
+
+    @property
+    def weight(self):
+        return self._prep().dequantize(torch.bfloat16)
+
+    def forward(self, x):
+        return scaled_linear_int8(x, self._prep(), self.bias)
+
+    def extra_repr(self):
+        return f"in_features={self.in_features}, out_features={self.out_features}, block={self.block}"
+
+
+LinearFP8Int8 = LinearInt8
+
+
+def convert_int8(model, block=128):
+    """Replace every nn.Linear with LinearInt8, in place. 1 byte/weight like
+    fp8, ~3x less error than e4m3 (CPU-measured), int8 tensor-core GEMM on
+    Turing. Works on CPU too (reference/testing)."""
+    return _convert_lowprec(model, lambda lin: LinearInt8(lin, block))
+
+
+convert_fp8_int8 = convert_int8

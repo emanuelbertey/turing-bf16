@@ -3,16 +3,20 @@
     python -m bench.lowprec
 
 Expectation, stated before measuring: sm_75 has no fp8/fp4 tensor cores, so
-the math is fp16 math plus quantize/dequantize overhead. fp8/fp4 should NOT
-beat native fp16 GEMM; the win to look for is weight bytes (1/2, 1/4 of bf16)
-and decode (M=1) bandwidth. If a row beats fp16, suspect the measurement.
+fp8/fp4 math is fp16 math plus quantize/dequantize overhead and should NOT
+beat native fp16 GEMM; the win there is weight bytes (1/2, 1/4 of bf16) and
+decode (M=1) bandwidth. The fp8->int8 row is different: int8 tensor cores
+run at 2x the fp16 rate on a T4, but per-block GEMMs (K/128 launches) plus
+activation quantization eat into that; M=1 falls back off _int_mm (M > 16
+required on CUDA), so decode should NOT win there. Measure, do not assume.
 """
 import time
 
 import torch
 
 import tbf16
-from tbf16.lowprec import prepare_weight_fp4, prepare_weight_fp8, scaled_linear_fp4, scaled_linear_fp8
+from tbf16.lowprec import (prepare_weight_fp4, prepare_weight_fp8, prepare_weight_int8,
+                            scaled_linear_fp4, scaled_linear_fp8, scaled_linear_int8)
 
 
 def bench(fn, iters=50):
@@ -37,11 +41,13 @@ def main():
         w16, ws = tbf16.prepare_weight(w)
         p8 = prepare_weight_fp8(w.float(), "e4m3")
         p4 = prepare_weight_fp4(w.float())
+        p8i = prepare_weight_int8(w.float())
         rows = [
             ("fp16 native", lambda: x.half() @ w.half().t(), None),
             ("tbf16 bf16", lambda: tbf16.scaled_linear(x, w16, ws), None),
             ("fp8 e4m3 emu", lambda: scaled_linear_fp8(x.float(), p8), p8.nbytes),
             ("fp4 e2m1 emu", lambda: scaled_linear_fp4(x.float(), p4), p4.nbytes),
+            ("fp8->int8", lambda: scaled_linear_int8(x.float(), p8i), p8i.nbytes),
         ]
         print(f"\nM={M} K={K} N={N}  weight bf16 {w.numel() * 2 / 1e6:.1f} MB")
         for name, fn, nbytes in rows:

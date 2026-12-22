@@ -3,9 +3,11 @@ __version__ = "0.1.0"
 from .attention import sdpa
 from . import autograd
 from .convert import Linear, TrainLinear, convert, install_sdpa, is_supported_gpu, uninstall_sdpa
-from .lowprec import (LinearFP4, LinearFP8, convert_fp4, convert_fp8, dequantize_blocks,
-                      prepare_weight_fp4, prepare_weight_fp8, quantize_blocks, scaled_linear_fp4,
-                      scaled_linear_fp8)
+from .lowprec import (LinearFP4, LinearFP8, LinearFP8Int8, LinearInt8, convert_fp4, convert_fp8,
+                      convert_fp8_int8, convert_int8, dequantize_blocks, dequantize_int8_blocks,
+                      prepare_weight_fp4, prepare_weight_fp8, prepare_weight_fp8_int8,
+                      prepare_weight_int8, quantize_blocks, quantize_int8_blocks, scaled_linear_fp4,
+                      scaled_linear_fp8, scaled_linear_fp8_int8, scaled_linear_int8)
 from .ops import prepare_weight, quantize_rows, scaled_linear
 from .patch import TuringBF16Mode, patch
 
@@ -14,4 +16,8 @@ __all__ = ["quantize_rows", "scaled_linear", "prepare_weight", "sdpa", "patch", 
            "is_supported_gpu",
            "convert_fp8", "convert_fp4", "LinearFP8", "LinearFP4",
            "prepare_weight_fp8", "prepare_weight_fp4", "scaled_linear_fp8", "scaled_linear_fp4",
-           "quantize_blocks", "dequantize_blocks"]
+           "quantize_blocks", "dequantize_blocks",
+           "convert_int8", "convert_fp8_int8", "LinearInt8", "LinearFP8Int8",
+           "prepare_weight_int8", "prepare_weight_fp8_int8",
+           "scaled_linear_int8", "scaled_linear_fp8_int8",
+           "quantize_int8_blocks", "dequantize_int8_blocks"]

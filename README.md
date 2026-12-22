@@ -170,6 +170,7 @@ are already on the GPU.
 | `tbf16.autograd.linear(x, w, b)`, `tbf16.autograd.sdpa(...)` | Differentiable versions. |
 | `tbf16.convert_fp8(model, fmt="e4m3", block=128)` / `tbf16.convert_fp4(model, block=128)` | Replace Linear layers with fp8 (e4m3/e5m2) or packed fp4 (e2m1) weight storage, block power-of-two scales, fp16 tensor-core math. Memory/bandwidth tradeoff, not a speedup (below). |
 | `tbf16.prepare_weight_fp8(w)` / `prepare_weight_fp4(w)`, `tbf16.scaled_linear_fp8(x, prep)` / `scaled_linear_fp4(x, prep)` | Lower-level fp8/fp4 linear. |
+| `tbf16.convert_int8(model, block=128)` (alias `convert_fp8_int8`) | fp8-class storage on int8 tensor cores: 1 byte/weight, block power-of-two scales, `torch._int_mm` GEMM. ~3x less error than e4m3 (below). |
 | `tbf16.patch()` | Context manager that intercepts `F.linear`/SDPA without converting the model. Convenient, but caches an extra fp16 copy of the weights. |
 | `python -m tbf16` | Self-check. |
 
@@ -205,6 +206,24 @@ bf16 precision. Quantization is bit-identical to real CPU fp8/fp4 conversion
 `tests/test_lowprec.py`); linear relative error vs fp64 on Gaussian data:
 e4m3 ~3.7e-2, e5m2 ~7.5e-2, e2m1 ~1.7e-1. GPU speed is unmeasured until
 `python -m bench.lowprec` runs on a T4.
+
+### fp8-class on int8 tensor cores (`convert_int8` / `convert_fp8_int8`)
+
+Turing *does* have int8 tensor cores at twice the fp16 rate (T4: 130 TOPS
+int8 vs 65 TFLOPS fp16). So the same 1 byte/weight can be stored as int8
+instead of fp8: one exact power-of-two scale per row-block, activations
+quantized the same way, per-block GEMM on the int8 tensor cores via
+`torch._int_mm` (int32 accumulation), scales undone in fp32. This is not fp8
+arithmetic and does not reproduce fp8 rounding — measured on CPU against
+real fp8 at block=128, int8 has *less* error: linear rel err vs fp64
+~1.3e-2 vs e4m3 ~3.7e-2 and e5m2 ~7.5e-2, because 127 linear levels beat
+3 mantissa bits inside a block. Tradeoff: no wide dynamic range inside a
+block, so one huge outlier crushes that block's small values (fp8 keeps
+relative precision); per-block scales bound it to one block. Honest speed
+limit: per-block GEMMs (K/128 launches) plus activation quantization eat
+into the 2x int8 rate, and CUDA `_int_mm` needs M > 16, so M=1 decode falls
+back off the int8 cores. Whether it beats fp16/tbf16 on a T4 is what
+`python -m bench.lowprec` measures; unmeasured until it runs there.
 
 ## When to use it (and when not)
 
